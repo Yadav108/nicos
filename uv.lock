@@ -3966,6 +3966,7 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://forge.frm2.tum.de/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "setuptools" },
     { name = "tomlkit" },
+    { name = "uncertainties" },
 ]
 
 [package.optional-dependencies]
@@ -3988,7 +3989,6 @@ gui = [
     { name = "python-redmine" },
     { name = "qscintilla", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "sshtunnel" },
-    { name = "uncertainties" },
 ]
 opt = [
     { name = "astropy", version = "6.0.1", source = { registry = "https://forge.frm2.tum.de/simple" }, marker = "python_full_version < '3.10'" },
@@ -4107,7 +4107,7 @@ requires-dist = [
     { name = "sshtunnel", marker = "extra == 'gui'", specifier = ">=0.4.0" },
     { name = "systemd-python", marker = "sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'opt'", specifier = ">=230" },
     { name = "tomlkit", specifier = ">=0.8.0" },
-    { name = "uncertainties", marker = "extra == 'gui'", specifier = "<=3.1.7" },
+    { name = "uncertainties", specifier = "<=3.1.7" },
 ]
 provides-extras = ["epics", "gui", "opt"]
 
