@@ -70,11 +70,6 @@ class IpythonNicosClient(NicosClient):
             return com
         return None
 
-    def connect(self, conndata, eventmask=None):
-        NicosClient.connect(self, conndata, eventmask)
-        if self.daemon_info.get('protocol_version') < 22:
-            raise RuntimeError('incompatible nicos server')
-
 
 @magics_class
 class Nicos(Magics):

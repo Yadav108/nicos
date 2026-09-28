@@ -111,19 +111,6 @@ class ConnectionHandler:
         self.ident = ident
         self.log.setPrefix('[handler #%s] ' % ident)
 
-    def check_host(self):
-        """Match the connecting host against the daemon's list of
-        trusted hosts.
-        """
-        for allowed in self.daemon.trustedhosts:
-            for possible in self.clientnames:
-                if allowed == possible:
-                    return
-        self.send_error_reply('permission denied')
-        self.log.error('login attempt from untrusted host: %s',
-                       self.clientnames)
-        raise CloseConnection
-
     def check_control(self):
         """Check if the current thread is the session's controlling thread."""
         he = self.controller.controlling_user
@@ -143,11 +130,7 @@ class ConnectionHandler:
 
     def handle(self):
         """Handle a single connection."""
-        self.log.info('connection from %s', self.clientnames)
-
-        # check trusted hosts list, if nonempty
-        if self.daemon.trustedhosts:
-            self.check_host()
+        self.log.info('connection from %s', self.client)
 
         authenticators = self.daemon.get_authenticators()
         pubkey, privkey = rsa.newkeys(512)

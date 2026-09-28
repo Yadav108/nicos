@@ -28,7 +28,7 @@ import threading
 import time
 
 from nicos import config, nicos_version
-from nicos.core import Attach, ConfigurationError, Device, Param, host, listof
+from nicos.core import Attach, ConfigurationError, Device, Param, host
 from nicos.core.utils import system_user
 from nicos.protocols.daemon.websocket import DEFAULT_PORT
 from nicos.services.daemon.auth import Authenticator
@@ -59,10 +59,6 @@ class NicosDaemon(Device):
         'updateinterval': Param('Interval for watch expressions checking and'
                                 ' sending updates to the clients',
                                 type=float, unit='s', default=0.2),
-        'trustedhosts':   Param('A list of trusted hosts allowed to log in',
-                                type=listof(str),
-                                ext_desc='An empty list means all hosts are '
-                                'allowed.'),
         'simmode':        Param('Whether to always start in dry run mode',
                                 type=bool),
         'autosimulate':   Param('Whether to simulate scripts when running them',
@@ -129,12 +125,15 @@ class NicosDaemon(Device):
 
     def start(self):
         """Start the daemon's server."""
+        # bind synchronously, so that e.g. an address already in use
+        # fails startup right away instead of only killing the server
+        # thread silently
+        self._server.bind()
         self.log.info('NICOS daemon v%s started, starting server on %s',
                       nicos_version, self.server)
         # startup the script thread
         self._controller.start_script_thread()
-        self._worker = createThread('daemon server', self._server.start,
-                                    args=(self._long_loop_delay,))
+        self._worker = createThread('daemon server', self._server.serve_forever)
 
     def wait(self):
         while not self._stoprequest:

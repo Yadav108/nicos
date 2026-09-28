@@ -7,8 +7,8 @@ from typing import Any, Union
 import msgspec
 
 DEFAULT_PORT = 1301
-PROTO_VERSION = 1
-WS_PATH = '/api/v1/daemon'
+PROTO_VERSION = 30
+WS_PATH = '/daemon'
 SUBPROTOCOLS = ('nicos.msgpack.v1', 'nicos.json.v1')
 
 
