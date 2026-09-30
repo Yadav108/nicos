@@ -83,7 +83,7 @@ epics = [
 ]
 gui = [
     "gr==1.23.3 ; sys_platform == 'darwin'",
-    "gr>=1.23.2",
+    "gr>=1.30.0 ; sys_platform != 'darwin'",
     "pyqt5>=5.13.0 ; sys_platform == 'linux'",
     "pyqt5>=5.15.6 ; sys_platform == 'win32'",
     "pyqt6>=6.7,<6.8 ; sys_platform == 'darwin'",
