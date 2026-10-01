@@ -85,6 +85,18 @@ class TestClient(ClientTestMixin, NicosClient):
         NicosClient.__init__(self, print)
 
 
+class LenientTestClient(ClientTestMixin, NicosClient):
+    """Like TestClient, but does not assert on 'error' or 'disconnected'
+    signals, so it can be used to test the client's fault handling itself.
+    """
+    def __init__(self):
+        ClientTestMixin.__init__(self)
+        NicosClient.__init__(self, print)
+
+    def signal(self, name, data=None, data2=None):  # pylint: disable=W0221
+        self._signals.append((name, data, data2))
+
+
 def client_with_class(client_class, auth):
     """Create a nicos client session and log in"""
     client = client_class()
@@ -110,3 +122,8 @@ def client(daemon):
 @pytest.fixture
 def adminclient(daemon):
     yield from client_with_class(TestClient, 'admin:admin')
+
+
+@pytest.fixture(scope='function')
+def lenient_client(daemon):
+    yield from client_with_class(LenientTestClient, 'user:user')
