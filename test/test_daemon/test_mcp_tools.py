@@ -1,0 +1,920 @@
+"""Tests for the daemon's MCP tools."""
+
+import json
+import logging
+import re
+import time
+from types import SimpleNamespace
+from urllib.request import Request, urlopen
+
+import pytest
+
+from nicos.core import CacheError
+from nicos.core.status import BUSY, OK
+from nicos.protocols.daemon import STATUS_IDLE, STATUS_RUNNING
+from nicos.services.daemon import mcp_tools
+from nicos.services.daemon.mcp import INSTRUCTIONS, McpContext, ToolError
+from nicos.utils.loggers import INPUT
+
+from test.test_daemon.test_client import load_setup
+from test.utils import daemon_addr
+
+session_setup = 'mcp'
+
+
+# what the tests expect in the cache; password must never be shown
+CACHE_VALUES = {
+    'motor1': {'value': 12.3, 'status': (OK, 'idle'), 'password': 'secret123'},
+    'temp1': {'value': 4.2, 'status': (BUSY, 'ramping')},
+    'shutter': {'value': 'open', 'status': (OK, '')},
+}
+
+
+def _daemon_context(session, status=STATUS_IDLE, script=None, messages=()):
+    """The real session; the daemon's script state and message buffer are
+    not part of it."""
+    controller = SimpleNamespace(status=status, current_script=script,
+                                 lineno=7)
+    return McpContext(session, SimpleNamespace(_controller=controller,
+                                               _messages=list(messages)))
+
+
+@pytest.fixture
+def context(session):
+    for setup in ('mcp', 'mcp_extra', 'mcp_history'):
+        for name in session.getSetupInfo()[setup]['devices']:
+            session.getDevice(name)
+    # undo what earlier tests put into the cache; the axes, the coder, the
+    # detector and the hidden motor have no value until something reads them
+    for name in ('motor1', 'temp1', 'shutter', 'det1', 'hidden', 'Sth', 'Psi',
+                 'coder1'):
+        for key in ('value', 'target', 'fixed'):
+            session.cache.delete(name, key)
+    for name, values in CACHE_VALUES.items():
+        for key, value in values.items():
+            session.cache.put(name, key, value)
+    # values reach the server shortly after; "updated" is asked from there
+    session.cache.flush()
+    return _daemon_context(session)
+
+
+def test_overview(context):
+    text = mcp_tools.get_overview(context)
+    assert text.startswith('# get_overview')
+    assert 'truncated: no' in text
+    assert '## rules' in text
+    assert 'never start scripts' in text
+    assert 'https://forge.frm2.tum.de/nicos/doc/nicos-master/' in text
+    assert 'instrument: INSTR (' in text
+    exp = context.session.experiment
+    assert 'proposal: %s "%s"' % (exp.proposal, exp.title) in text
+    assert 'detectors (used by scans and count): (none)' in text
+    assert 'environment (read at every scan point): (none)' in text
+    # no scripts folder until there is a tool that writes scripts
+    assert 'scripts/model' not in text
+    assert 'daemon: idle' in text
+    assert 'setups (4): mcp, mcp_extra, mcp_history, stdsystem' in text
+    assert re.search(r'^more setups: \d+ available, not loaded', text,
+                     re.MULTILINE)
+    assert 'devices: 10 user-visible' in text
+    assert re.search(r'^commands: \d+ ', text, re.MULTILINE)
+    exp.setDetectors(['det1'])
+    try:
+        assert 'detectors (used by scans and count): det1' in \
+            mcp_tools.get_overview(context)
+    finally:
+        exp.setDetectors([])
+
+
+def test_overview_running_script(context):
+    script = SimpleNamespace(name='myscan.py')
+    text = mcp_tools.get_overview(_daemon_context(context.session,
+                                                  STATUS_RUNNING, script))
+    assert "daemon: running 'myscan.py', line 7" in text
+
+
+def test_devices_index(context):
+    text = mcp_tools.get_info(context, section='devices')
+    assert 'shown 10 of 10 | truncated: no' in text
+    assert 'motor1  moveable  deg  Sample rotation' in text
+    assert 'temp1  moveable  K  Sample temperature' in text
+    assert 'det1  detector  s  Counting timer' in text
+    assert 'hidden' not in text
+    assert text.index('## setup mcp\n') < text.index('motor1') < \
+        text.index('## setup mcp_extra') < text.index('temp1')
+
+
+def test_devices_pattern(context):
+    text = mcp_tools.get_info(context, section='devices', name='temp*')
+    assert 'temp1' in text
+    assert 'motor1' not in text
+
+
+def test_device_detail(context):
+    text = mcp_tools.get_info(context, section='devices', name='MOTOR1')
+    # same as get_device_info for this device
+    assert text == mcp_tools.get_device_info(context, devices=['motor1'])
+    assert '## motor1' in text
+    assert 'setup: mcp' in text
+    assert 'description: Sample rotation' in text
+    assert 'value: 12.300 deg' in text
+    text = mcp_tools.get_info(context, section='devices', name='hidden')
+    assert 'hidden from the user device list' in text
+
+
+def test_device_detail_not_readable(context):
+    text = mcp_tools.get_device_info(context, devices=['Exp'])
+    assert 'type: device (nicos.devices.experiment.Experiment)' in text
+    assert 'value: - (device is not readable)' in text
+    assert 'Exp' not in mcp_tools.get_device_info(context)
+
+
+def test_unknown_device_suggests_names(context):
+    with pytest.raises(ToolError, match="unknown device 'motr1'; "
+                                        "did you mean: motor1"):
+        mcp_tools.get_info(context, section='devices', name='motr1')
+
+
+def test_commands_index_and_detail(context):
+    text = mcp_tools.get_info(context, section='commands')
+    assert re.search(r'^scan\(dev, .*\)  Scan over device\(s\) and count '
+                     r'detector\(s\)\.$', text, re.MULTILINE), text
+    # hidden commands are left out
+    assert 'SetMode' not in text
+    text = mcp_tools.get_info(context, section='commands', name='scan')
+    assert text.splitlines()[1] == '# truncated: no'
+    assert text.splitlines()[2].startswith('scan(dev, ')
+    assert 'For scans *around* a center, use the `cscan()` command.' in text
+
+
+def test_setups(context):
+    text = mcp_tools.get_info(context, section='setups')
+    assert 'mcp  Devices for the MCP tools test' in text
+    text = mcp_tools.get_info(context, section='setups', name='mcp_extra')
+    assert 'description: second setup for the MCP tools tests' in text
+    assert 'temp1' in text
+
+
+def test_setups_available_but_not_loaded(context):
+    text = mcp_tools.get_info(context, section='setups')
+    assert text.index('## loaded') < text.index('\nmcp  ') < \
+        text.index('## available, not loaded') < \
+        text.index('\naxis  axis') < text.index('\ntas  tas')
+    # sorted ignoring case
+    assert text.index('\nalias_config2  ') < text.index('\nalias_T  ')
+    # groups that users do not see either
+    for hidden in ('daemon', 'startup', 'script_tests'):
+        assert not re.search(r'^%s  ' % hidden, text, re.MULTILINE)
+    # patterns ignore case and apply to both groups
+    text = mcp_tools.get_info(context, section='setups', name='ALIAS*')
+    assert 'shown 5 of 5' in text
+    assert '## loaded' not in text
+    text = mcp_tools.get_info(context, section='setups', name='m*')
+    assert '\nmcp  ' in text
+    assert '\nmonotest  ' in text
+
+
+def test_bad_arguments(context):
+    with pytest.raises(ToolError, match='unknown section'):
+        mcp_tools.get_info(context, section='nosuch')
+    with pytest.raises(ToolError, match='section is required'):
+        mcp_tools.get_info(context, name='scan')
+
+
+def test_format_reply_truncates():
+    lines = ['x' * 99] * 1000
+    text = mcp_tools.format_reply('title', lines, 'narrow it')
+    assert len(text) <= mcp_tools.REPLY_LIMIT
+    assert 'truncated: yes' in text
+    assert '# hint: narrow it' in text
+
+
+def _call_tool(name, arguments):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': name, 'arguments': arguments}})
+    request = Request('http://%s/mcp' % daemon_addr, data=body.encode(),
+                      headers={'Content-Type': 'application/json'})
+    with urlopen(request, timeout=10) as response:
+        result = json.loads(response.read())['result']
+    text = result['content'][0]['text']
+    assert len(text) <= mcp_tools.REPLY_LIMIT
+    return result['isError'], text
+
+
+def test_overview_and_info_on_daemon(client):
+    load_setup(client, 'daemontest')
+
+    is_error, text = _call_tool('get_overview', {})
+    assert not is_error, text
+    assert 'instrument: INSTR' in text
+    assert 'daemontest' in text
+
+    is_error, text = _call_tool('get_info', {'section': 'devices'})
+    assert not is_error, text
+    assert 'dm1  moveable  mm' in text
+
+    is_error, text = _call_tool('get_info',
+                                {'section': 'commands', 'name': 'scan'})
+    assert not is_error, text
+    assert text.splitlines()[2].startswith('scan(')
+
+    is_error, text = _call_tool('get_info',
+                                {'section': 'devices', 'name': 'dmm1'})
+    assert is_error
+    assert 'did you mean' in text
+
+
+def test_positions_short_form(context):
+    text = mcp_tools.get_device_info(context)
+    assert 'shown 9 of 9 | truncated: no' in text
+    assert 'motor1  12.300  deg  ok' in text
+    assert 'temp1  4.200  K  busy: ramping' in text
+    assert 'shutter  open  -  ok' in text
+    assert 'hidden' not in text
+
+
+def test_positions_of_one_setup(context):
+    text = mcp_tools.get_device_info(context, setup='mcp')
+    assert 'motor1' in text
+    assert 'temp1' not in text
+    with pytest.raises(ToolError, match='did you mean: mcp'):
+        mcp_tools.get_device_info(context, setup='mpc')
+
+
+def test_positions_detail(context):
+    context.session.cache.put('motor1', 'target', 12.3)
+    text = mcp_tools.get_device_info(context, devices=['motor1'])
+    assert '# truncated: no' in text
+    assert 'value: 12.300 deg' in text
+    assert 'status: ok' in text
+    assert 'last target: 12.300 deg' in text
+    assert 'user limits: -10.000 .. 90.000' in text
+    assert 'absolute limits: -180.000 .. 180.000' in text
+    assert 's ago)' in text
+    # only allowlisted cache keys are ever read
+    assert 'secret123' not in text
+
+
+def test_positions_switch_without_unit(context):
+    text = mcp_tools.get_device_info(context, devices=['shutter'])
+    assert 'value: open\n' in text
+    assert 'allowed values: open, closed' in text
+    text = mcp_tools.get_info(context, section='devices', name='shutter')
+    assert 'allowed values: open, closed' in text
+
+
+def test_positions_empty_and_none_values(context):
+    context.session.cache.put('motor1', 'value', '')
+    context.session.cache.put('temp1', 'value', None)
+    text = mcp_tools.get_device_info(context)
+    assert "motor1  ''  deg  ok" in text
+    assert 'temp1  none  K  busy: ramping' in text
+
+
+def test_instructions_name_only_existing_tools():
+    names = {tool.name for tool in mcp_tools.TOOLS}
+    for text in [INSTRUCTIONS] + mcp_tools.RULES:
+        mentioned = set(re.findall(r'\b(?:get|create)_\w+|\bdry_run\b', text))
+        assert mentioned <= names, text
+
+
+def test_alias(context):
+    text = mcp_tools.get_device_info(context, devices=['rot'])
+    assert 'description: Sample rotation' in text
+    assert 'alias of: motor1' in text
+    assert 'type: moveable (nicos.devices.generic.virtual.VirtualMotor)' in text
+    text = mcp_tools.get_info(context, section='devices')
+    assert 'rot  moveable  deg  alias of motor1' in text
+
+
+def test_attached_devices_below(context):
+    text = mcp_tools.get_device_info(context, devices=['Sth'])
+    lines = text.splitlines()
+    i = lines.index('attached devices (below: what Sth uses):')
+    assert lines[i + 1:i + 4] == [
+        '  coder (Main axis encoder device): coder1  ?  deg  no value in '
+        'cache  sensor',
+        '  motor (Axis motor device): motor1  12.300  deg  ok  moveable',
+        '  obs (Auxiliary encoders used to verify position): not attached']
+    # nothing attaches Sth
+    assert 'used by' not in text
+
+
+def test_attached_devices_above_and_sides(context):
+    text = mcp_tools.get_device_info(context, devices=['motor1'])
+    lines = text.splitlines()
+    i = lines.index('used by (above: devices that attach motor1):')
+    assert lines[i + 1:i + 8] == [
+        '  coder1, as motor (Motor to read out to get coder value)',
+        '  Psi, as motor (Axis motor device) via alias rot',
+        '  Sth, as motor (Axis motor device)',
+        'next to it (sides: other devices attached to the same device):',
+        '  under coder1: (none)',
+        '  under Psi: (none)',
+        '  under Sth: coder=coder1']
+    assert 'attached devices (below' not in text
+    # get_info gives the same detail
+    assert text == mcp_tools.get_info(context, section='devices',
+                                      name='motor1')
+
+
+def test_attached_through_alias(context):
+    """Psi attaches the alias rot, not motor1, like the demo's tas attaches
+    the alias sth, not the table sth_st."""
+    lines = mcp_tools.get_device_info(context, devices=['rot']).splitlines()
+    assert '  Psi, as motor (Axis motor device)' in lines
+    assert '  Sth, as motor (Axis motor device) via device motor1' in lines
+    lines = mcp_tools.get_device_info(context, devices=['Psi']).splitlines()
+    assert '  motor (Axis motor device): rot  12.300  deg  ok  moveable' \
+        in lines
+
+
+def test_no_relations_no_lines(context):
+    text = mcp_tools.get_device_info(context, devices=['temp1'])
+    assert 'attached' not in text
+    assert 'used by' not in text
+
+
+def test_detector_without_value(context):
+    text = mcp_tools.get_device_info(context, devices=['det1'])
+    assert 'value: ? - no current value; detectors have one only during ' \
+        'and shortly after counting' in text
+
+
+def test_positions_missing_value(context):
+    text = mcp_tools.get_device_info(context, devices=['hidden'])
+    assert 'value: ? - no value in cache' in text
+
+
+def test_target_of_moving_device(context):
+    context.session.cache.put('temp1', 'target', 5.0)
+    text = mcp_tools.get_device_info(context, devices=['temp1'])
+    # temp1 is busy, so this is where it is going
+    assert 'target: 5.000 K' in text
+    assert 'last target' not in text
+
+
+def test_devices_as_string(context):
+    assert mcp_tools.get_device_info(context, devices='motor1') == \
+        mcp_tools.get_device_info(context, devices=['motor1'])
+
+
+def test_setup_not_loaded(context):
+    for call in (lambda: mcp_tools.get_device_info(context, setup='axis'),
+                 lambda: mcp_tools.get_info(context, section='setups',
+                                            name='AXIS')):
+        with pytest.raises(ToolError, match="setup '(axis|AXIS)' exists but "
+                                            "is not loaded; loaded setups: "
+                                            "mcp, mcp_extra, mcp_history, "
+                                            "stdsystem"):
+            call()
+    with pytest.raises(ToolError, match="unknown loaded setup 'nosuch'"):
+        mcp_tools.get_device_info(context, setup='nosuch')
+
+
+def test_setup_devices_sorted_ignoring_case(context):
+    text = mcp_tools.get_info(context, section='setups', name='mcp')
+    assert text.index('\n  motor1  ') < text.index('\n  Psi  ') < \
+        text.index('\n  rot  ') < text.index('\n  Sth  ')
+
+
+def test_index_without_matches(context):
+    text = mcp_tools.get_info(context, section='commands', name='zz*')
+    assert 'shown 0 of 0' in text
+    assert '# nothing found' in text
+    text = mcp_tools.get_info(context, section='commands')
+    assert 'nothing found' not in text
+
+
+def test_positions_bad_arguments(context, monkeypatch):
+    with pytest.raises(ToolError, match='did you mean: motor1'):
+        mcp_tools.get_device_info(context, devices=['motr1'])
+    with pytest.raises(ToolError, match='not both'):
+        mcp_tools.get_device_info(context, devices=['motor1'], setup='mcp')
+    with pytest.raises(ToolError, match='at most'):
+        mcp_tools.get_device_info(
+            context, devices=['motor1'] * (mcp_tools.MAX_DETAIL_DEVICES + 1))
+    monkeypatch.setattr(context.session, 'cache', None)
+    with pytest.raises(ToolError, match='no cache connection'):
+        mcp_tools.get_device_info(context)
+
+
+def test_get_device_info_on_daemon(client):
+    load_setup(client, 'daemontest')
+    client.run_and_wait('read(dm1)')
+
+    is_error, text = _call_tool('get_device_info', {})
+    assert not is_error, text
+    assert 'dm1  ' in text
+
+    is_error, text = _call_tool('get_device_info', {'devices': ['dm1']})
+    assert not is_error, text
+    assert 'mm' in text
+    assert 'user limits: -50' in text
+    assert 'absolute limits: -100' in text
+
+    is_error, text = _call_tool('get_device_info', {'device': 'dm1'})
+    assert is_error
+    assert text == "unknown argument 'device'; allowed: devices, setup"
+
+    # a real Axis: dm1 is attached below it as its motor
+    is_error, text = _call_tool('get_device_info', {'devices': ['dax']})
+    assert not is_error, text
+    assert 'attached devices (below: what dax uses):' in text
+    assert re.search(r'^  motor \([^)]*\): dm1  .*  moveable$', text,
+                     re.MULTILINE), text
+    assert re.search(r'^  coder \([^)]*\): not attached$', text,
+                     re.MULTILINE), text
+    is_error, text = _call_tool('get_device_info', {'devices': ['dm1']})
+    assert not is_error, text
+    assert re.search(r'^  dax, as motor', text, re.MULTILINE), text
+    # the alias of dm1 is not counted as a device that attaches it
+    assert 'dmalias, as' not in text
+
+
+# -- output logs, with messages shaped like those of a real daemon ---------
+
+T0 = time.mktime((2026, 11, 24, 14, 44, 0, 0, 0, -1))
+NAME_ERROR = '''\
+Traceback (most recent call last):
+  File "/nicos/services/daemon/script.py", line 157, in execute
+    controller.start_exec(self.code[self.curblock],
+        password             = 'hunter2'
+
+  File "<script>", line 3, in <module>
+    x = undefined_name
+NameError: name 'undefined_name' is not defined'''
+LIMIT_ERROR = '''\
+Traceback (most recent call last):
+  File "/nicos/core/device.py", line 1707, in _check_start
+    raise LimitError(self, 'moving to %s is not allowed: %s' %
+        pos                  = 9999.0
+
+nicos.core.errors.LimitError: [sth_st] moving to 9999.000 deg is not allowed'''
+MESSAGES = [
+    ('nicos', T0, INPUT,
+     '>>> [admin 2026-11-24 14:44:00]  scan(sth, 304, 0.5, 5, t=0.2)\n',
+     None, 'r1'),
+    ('nicos', T0 + 1, logging.INFO, '=' * 100 + '\n', None, 'r1'),
+    ('nicos', T0 + 2, logging.INFO,
+     '1/5      304.000  2.001    0.200    637\n', None, 'r1'),
+    ('nicos', T0 + 3, logging.DEBUG, 'debug detail\n', None, 'r1'),
+    ('nicos', T0 + 60, INPUT,
+     '>>> [user 2026-11-24 14:45:00] -------------------- run.py\n'
+     'for i in range(2):\n    maw(T, 5)\nx = undefined_name\n' + '-' * 40,
+     None, 'r2'),
+    ('T', T0 + 61, logging.INFO, 'moving to 5.000 K\n', None, 'r2'),
+    ('nicos', T0 + 62, logging.WARNING, 'helium level low\n', None, 'r2'),
+    ('nicos', T0 + 63, logging.ERROR,
+     "NameError - name 'undefined_name' is not defined\n", NAME_ERROR, 'r2'),
+    ('sth_st', T0 + 64, logging.ERROR, 'Out of bounds - [sth_st] moving to '
+     '9999.000 deg is not allowed\n', LIMIT_ERROR, 'r3'),
+]
+
+
+def _logs(messages=None, **arguments):
+    # the logs come only from the daemon's message buffer, not the session
+    context = _daemon_context(None, messages=MESSAGES if messages is None
+                              else messages)
+    return mcp_tools.get_output_logs(context, **arguments)
+
+
+def test_logs_all():
+    text = _logs()
+    lines = text.splitlines()
+    assert lines[0].startswith('# get_output_logs | view=all | '
+                               '14:44:00 to 14:45:04 (')
+    assert lines[1] == '# shown 8 of 8 | truncated: no | cursor: none'
+    assert '# buffer: 9 messages since 2026-11-24 14:44:00' in text
+    assert '14:44:00 > scan(sth, 304, 0.5, 5, t=0.2) (by admin)' in lines
+    # rulers and blank runs that only align console output are shortened
+    assert '14:44:01 ==========' in lines
+    assert '14:44:02 1/5  304.000  2.001  0.200  637' in lines
+    assert 'debug detail' not in text
+    assert '14:45:01 T: moving to 5.000 K' in lines
+    assert '14:45:02 WARNING helium level low' in lines
+
+
+def test_logs_tracebacks_are_short():
+    lines = _logs().splitlines()
+    i = lines.index("14:45:03 ERROR NameError - name 'undefined_name' is "
+                    "not defined")
+    assert lines[i + 1] == '    stopped at script line 3: x = undefined_name'
+    assert lines[i + 2].startswith('14:45:04 ERROR sth_st: Out of bounds')
+    text = '\n'.join(lines)
+    # no frames, no local variables
+    assert 'hunter2' not in text
+    assert 'device.py' not in text
+
+
+def test_logs_traceback_keeps_new_exception_text():
+    message = ('nicos', T0, logging.ERROR, 'error in scan\n',
+               'Traceback (most recent call last):\n  File "x.py", line 1\n'
+               'ValueError: bad step', None)
+    assert '    ValueError: bad step' in _logs([message]).splitlines()
+
+
+def test_logs_script_code_keeps_indentation():
+    lines = _logs(view='input').splitlines()
+    i = lines.index('14:45:00 > script run.py (by user):')
+    assert lines[i + 1:i + 4] == ['    for i in range(2):',
+                                  '        maw(T, 5)',
+                                  '    x = undefined_name']
+    assert not any(set(line.strip()) == {'-'} for line in lines)
+
+
+def test_logs_views():
+    text = _logs(view='input')
+    assert 'shown 2 of 2' in text
+    assert 'moving to' not in text
+    text = _logs(view='problems')
+    assert 'shown 5 of 5' in text
+    assert 'helium level low' in text
+    assert 'run.py' in text
+    assert 'moving to 5.000 K' not in text
+
+
+def test_logs_paging_with_cursor():
+    text = _logs(last_n=3)
+    assert '# shown 3 of 8 | truncated: yes | cursor: %r' % (T0 + 62) in text
+    assert 'cursor=' in text
+    text = _logs(last_n=3, cursor=repr(T0 + 62))
+    assert 'shown 3 of 5 | truncated: yes' in text
+    assert '14:44:02 1/5' in text
+    assert 'helium' not in text
+    text = _logs(last_n=3, cursor=repr(T0 + 2))
+    assert 'shown 2 of 2 | truncated: no | cursor: none' in text
+
+
+def test_logs_time_window():
+    assert 'shown 5 of 5' in _logs(**{'from': '2026-11-24 14:45'})
+    assert 'shown 3 of 3' in _logs(**{'to': '2026-11-24T14:44:30'})
+    now = time.time()
+    recent = [('nicos', now - 7200, logging.INFO, 'two hours ago', None, ''),
+              ('nicos', now - 60, logging.INFO, 'a minute ago', None, '')]
+    text = _logs(recent, **{'from': '-1h', 'to': 'now'})
+    assert 'a minute ago' in text
+    assert 'two hours ago' not in text
+    assert 'shown 2 of 2' in _logs(recent, **{'from': '-3h'})
+
+
+def test_logs_filter():
+    assert 'shown 1 of 1' in _logs(filter='HELIUM')
+    # also matches the source of a message
+    assert '14:45:01 T: moving' in _logs(filter='^T$')
+    # not a valid regular expression: used as plain text
+    text = _logs(filter='scan(')
+    assert 'shown 1 of 1' in text
+    assert "filter='scan('" in text
+    text = _logs(filter='nothing like this')
+    assert '# nothing found' in text
+
+
+def test_logs_leave_out_the_endpoints_own_lines():
+    own = ('Daemon', T0 + 70, logging.INFO,
+           "[mcp] get_output_logs() -> get_output_logs | view=all\n", None, '')
+    text = _logs(MESSAGES + [own])
+    assert '[mcp]' not in text
+    assert 'shown 8 of 8' in text
+
+
+def test_logs_dates_across_days():
+    messages = [('nicos', T0 - 86400, logging.INFO, 'yesterday', None, ''),
+                ('nicos', T0, logging.INFO, 'today', None, '')]
+    assert '2026-11-24 14:44:00 today' in _logs(messages).splitlines()
+
+
+def test_logs_size_limits():
+    messages = [('nicos', T0 + i, logging.INFO, 'x' * 5000, None, '')
+                for i in range(mcp_tools.MAX_LOG_ITEMS)]
+    text = _logs(messages, last_n=mcp_tools.MAX_LOG_ITEMS)
+    assert len(text) <= mcp_tools.REPLY_LIMIT
+    assert '[cut, 4700 more chars]' in text
+    assert 'truncated: yes' in text
+    # the newest messages are kept
+    assert _logs(messages[-1:]).splitlines()[-1] in text.splitlines()
+    script = ('nicos', T0, INPUT, '>>> [a 2026-11-24 14:44:00] -- x\n' +
+              'read()\n' * 1000, None, '')
+    assert '[cut, ' in _logs([script])
+
+
+def test_logs_empty_buffer(context):
+    text = _logs([])
+    assert '# nothing found' in text
+    assert 'buffer: empty' in text
+    assert 'logs: none yet' in mcp_tools.get_overview(context)
+    assert 'logs: 9 messages since 2026-11-24 14:44:00 -> get_output_logs' \
+        in mcp_tools.get_overview(_daemon_context(context.session,
+                                                  messages=MESSAGES))
+
+
+@pytest.mark.parametrize('arguments, error', [
+    ({'view': 'inputs'}, 'did you mean: input'),
+    ({'last_n': 0}, 'last_n must be'),
+    ({'last_n': 201}, 'last_n must be'),
+    ({'last_n': '5'}, 'last_n must be'),
+    ({'last_n': True}, 'last_n must be'),
+    ({'from': 'yesterday'}, "cannot read from='yesterday'"),
+    ({'cursor': 'abc'}, 'invalid cursor'),
+])
+def test_logs_bad_arguments(arguments, error):
+    with pytest.raises(ToolError, match=error):
+        _logs(**arguments)
+
+
+def test_get_output_logs_on_daemon(client):
+    load_setup(client, 'daemontest')
+    client.run_and_wait("printinfo('hello from the mcp test')")
+
+    is_error, text = _call_tool('get_output_logs', {'filter': 'mcp test'})
+    assert not is_error, text
+    assert re.search(r"\d\d:\d\d:\d\d > printinfo\('hello from the mcp "
+                     r"test'\) \(by user\)", text)
+    assert re.search(r'\d\d:\d\d:\d\d hello from the mcp test', text)
+
+    is_error, text = _call_tool('get_output_logs', {'view': 'input',
+                                                    'last_n': 1})
+    assert not is_error, text
+    assert 'shown 1 of' in text
+
+
+# -- history, filled into and read back from the test cache -----------------
+#
+# As in test_stresstest/test_cache.py, the points are put with times just
+# before now: the flatfile database stores every value in the file of the
+# current day, and a range up to now reads that file.  Its history lasts for
+# the whole test run, so every test has a device of its own (setup
+# mcp_history) and sees no points of another test.
+
+def _hour():
+    """The hour up to a second ago, and T0 44 minutes into it: the times of
+    14:00, 15:00 and 14:44."""
+    until = float(int(time.time()) - 1)
+    return until - 3600, until, until - 3600 + 2640
+
+
+def _date(stamp):
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp))
+
+
+def _clock(stamp, since, until):
+    """A time as get_history shows it: the date only if the range has two."""
+    if time.localtime(since)[:3] != time.localtime(until)[:3]:
+        return _date(stamp)
+    return time.strftime('%H:%M:%S', time.localtime(stamp))
+
+
+def _write(session, device, points, key='value'):
+    """Put (time, value) points into the cache; a value of None deletes, as
+    a value that expires does: only then is the same value stored again."""
+    for stamp, value in points:
+        if value is None:
+            session.cache.delete(device, key, time=stamp)
+        else:
+            session.cache.put(device, key, value, time=stamp)
+    session.cache.flush()
+
+
+def _query(context, device, since, until, **arguments):
+    return mcp_tools.get_history(context, device=device, **dict(
+        {'from': _date(since), 'to': _date(until)}, **arguments))
+
+
+def _history(context, device, writes, since, until, **arguments):
+    _write(context.session, device, writes, arguments.get('key', 'value'))
+    return _query(context, device, since, until, **arguments)
+
+
+def test_history_numbers(context):
+    """"How did T behave?" / "was it stable?": summary, then the changes."""
+    since, until, t0 = _hour()
+    text = _history(context, 'T_numbers', [(t0 - 86400, 4.0), (t0, 4.1),
+                                           (t0 + 60, 4.3), (t0 + 120, 4.2)],
+                    since, until)
+    lines = text.splitlines()
+    assert lines[0].startswith('# get_history | T_numbers/value | %s to %s (' %
+                               (_clock(since, since, until),
+                                _clock(until, since, until)))
+    assert lines[1] == '# shown 3 of 3 changes | truncated: no | cursor: none'
+    assert 'unit: K' in lines
+    # the value from before the range keeps its own date; values are raw,
+    # not rounded by the device format (ManualMove formats to 3 digits)
+    assert 'at start: 4.0 (set %s)' % _date(t0 - 86400) in lines
+    assert 'changes in range: 3' in lines
+    assert 'first: 4.1 at %s' % _clock(t0, since, until) in lines
+    assert 'last: 4.2 at %s' % _clock(t0 + 120, since, until) in lines
+    assert 'min: 4.0 at %s' % _date(t0 - 86400) in lines
+    assert 'max: 4.3 at %s' % _date(t0 + 60) in lines
+    # 4.0 held 2640 s, 4.1 and 4.3 60 s each, 4.2 840 s until the end
+    assert re.search(r'^mean \(time-weighted\): 4\.0533333\d*, spread '
+                     r'\(max - min\): 0\.2999999\d*, std dev '
+                     r'\(time-weighted\): 0\.0903\d+$', text, re.MULTILINE)
+    assert lines[-4:] == ['## time, value (raw)'] + [
+        '%s  %s' % (_clock(stamp, since, until), value)
+        for stamp, value in ((t0, 4.1), (t0 + 60, 4.3), (t0 + 120, 4.2))]
+
+
+def test_history_values_are_raw(context):
+    """No rounding by the device format, no cutting of long text."""
+    since, until, t0 = _hour()
+    text = _history(context, 'T_raw', [(t0, 39.99712834)], since, until)
+    assert '%s  39.99712834' % _clock(t0, since, until) in text
+    text = _history(context, 'sw_raw', [(t0, 'x' * 1000)], since, until)
+    assert '%s  %s' % (_clock(t0, since, until), 'x' * 1000) in text
+    assert '[cut' not in text
+
+
+def test_history_text_values(context):
+    """"When did the shutter close?": the changes, no number summary."""
+    since, until, t0 = _hour()
+    text = _history(context, 'SW_TEXT', [(t0 - 7200, 'open'),
+                                         (t0 + 30, 'closed'),
+                                         (t0 + 90, 'open')], since, until)
+    assert text.startswith('# get_history | sw_text/value |')
+    assert 'at start: open (set %s)' % _date(t0 - 7200) in text
+    assert '%s  closed\n%s  open' % (_clock(t0 + 30, since, until),
+                                     _clock(t0 + 90, since, until)) in text
+    assert 'min:' not in text
+    assert 'unit:' not in text
+
+
+def test_history_status(context):
+    """"Where did the motor stop?" also needs when it stopped moving."""
+    since, until, t0 = _hour()
+    text = _history(context, 'T_status', [(t0, (BUSY, 'ramping')),
+                                          (t0 + 300, (OK, 'idle'))],
+                    since, until, key='status')
+    assert '%s  busy: ramping\n%s  ok' % (_clock(t0, since, until),
+                                          _clock(t0 + 300, since, until)) \
+        in text
+    assert 'last: ok at %s' % _clock(t0 + 300, since, until) in text
+    assert 'mean' not in text
+
+
+def test_history_repeated_values_are_collapsed(context):
+    """A value that expired is stored again when it comes back, e.g. after
+    a restart: those are no changes."""
+    since, until, t0 = _hour()
+    text = _history(context, 'sw_repeated', [
+        (t0 - 7200, 'open'), (t0, None), (t0, 'open'), (t0, None),
+        (t0, 'open'), (t0 + 30, 'closed'), (t0 + 60, None),
+        (t0 + 60, 'closed'), (t0 + 90, 'open')], since, until)
+    lines = text.splitlines()
+    assert lines[1] == '# shown 2 of 2 changes | truncated: no | cursor: none'
+    assert 'changes in range: 2 (3 repeated values left out)' in lines
+    assert lines[-2:] == ['%s  closed' % _clock(t0 + 30, since, until),
+                          '%s  open' % _clock(t0 + 90, since, until)]
+    # the first value seen in the range is kept when nothing came before
+    text = _history(context, 'sw_first', [(t0, 'open'), (t0 + 60, None),
+                                          (t0 + 60, 'open')], since, until)
+    assert 'changes in range: 1 (1 repeated value left out)' in text
+    assert 'first: open at %s' % _clock(t0, since, until) in text
+
+
+def test_history_restart_rewrite_is_no_change(context):
+    since, until, t0 = _hour()
+    text = _history(context, 'T_restart', [(t0 - 86400, 12.3), (t0, None),
+                                           (t0, 12.3)], since, until)
+    assert 'changes in range: 0 (1 repeated value left out)' in text
+    assert 'no change in range: the value at start held throughout' in text
+
+
+def test_history_mean_is_time_weighted(context):
+    """40 K for almost the whole hour and a short dip: the mean stays near 40,
+    not the plain mean of the few logged values."""
+    since, until, _ = _hour()
+    points = [(since - 86400, 40.0), (since + 3420, 39.6),
+              (since + 3480, 39.8), (since + 3540, 40.0)]
+    text = _history(context, 'T_mean', points, since, until)
+    # 40.0 for 3420 + 60 s, 39.6 and 39.8 for 60 s each
+    assert re.search(r'mean \(time-weighted\): 39\.99\d*, spread '
+                     r'\(max - min\): 0\.399999\d*', text)
+    assert 'min: 39.6 at %s' % _date(since + 3420) in text
+
+
+def test_history_no_change_in_range(context):
+    since, until, t0 = _hour()
+    text = _history(context, 'T_unchanged', [(t0 - 6 * 86400, 12.3)],
+                    since, until)
+    assert 'at start: 12.3 (set %s)' % _date(t0 - 6 * 86400) in text
+    assert 'changes in range: 0' in text
+    assert 'no change in range: the value at start held throughout' in text
+    assert '## time' not in text
+
+
+def test_history_paging_with_cursor(context):
+    """Many changes: raw rows, newest first kept, older ones by cursor; the
+    summary always covers the whole range."""
+    since, until, _ = _hour()
+    points = [(since + 10 * i, float(i)) for i in range(300)]
+    text = _history(context, 'T_paging', points, since, until, points=10)
+    lines = text.splitlines()
+    assert lines[1] == '# shown 10 of 300 changes | truncated: yes | ' \
+        'cursor: %r' % (since + 2900)
+    assert '# hint: older changes: the same call with cursor=...; or ' \
+        'narrow from/to' in lines
+    # the newest 10, raw: change 290 is 2900 s into the range
+    assert lines[-10] == '%s  290.0' % _clock(since + 2900, since, until)
+    assert lines[-1] == '%s  299.0' % _clock(since + 2990, since, until)
+    assert 'min: 0.0 at %s' % _date(since) in lines
+    text = _query(context, 'T_paging', since, until, points=10,
+                  cursor=repr(since + 2900))
+    assert 'shown 10 of 290 changes | truncated: yes' in text
+    assert text.splitlines()[-1].endswith('  289.0')
+    assert 'min: 0.0 at %s' % _date(since) in text
+    text = _query(context, 'T_paging', since, until, points=10,
+                  cursor=repr(since + 100))
+    assert 'shown 10 of 10 changes | truncated: no | cursor: none' in text
+
+
+def test_history_text_values_keep_the_newest(context):
+    since, until, t0 = _hour()
+    changes = [(t0 + i, 'state%d' % i) for i in range(10)]
+    text = _history(context, 'sw_newest', changes, since, until, points=3)
+    assert '# shown 3 of 10 changes | truncated: yes | cursor: %r' % \
+        (t0 + 7) in text
+    assert 'state9' in text
+    assert 'state6' not in text.split('## time, value (raw)')[1]
+
+
+def test_history_alias(context):
+    since, until, t0 = _hour()
+    _write(context.session, 'T_aliased', [(t0, 1.0)])
+    text = _query(context, 'T_alias', since, until)
+    assert text.startswith('# get_history | T_aliased/value |')
+    assert 'alias: T_alias points to T_aliased; this is the history of ' \
+        'T_aliased' in text
+    assert '%s  1.0' % _clock(t0, since, until) in text
+
+
+def test_history_nothing_found(context):
+    since, until, _ = _hour()
+    text = _query(context, 'T_empty', since, until)
+    assert '# nothing found: no value of T_empty in the cache history' in text
+    assert 'changes in range: 0' in text
+
+
+def test_history_relative_times(context):
+    now = time.time()
+    _write(context.session, 'T_relative', [(now - 7200, 1.0), (now - 60, 2.0)])
+    text = mcp_tools.get_history(context, device='T_relative',
+                                 **{'from': '-1h', 'to': 'now'})
+    assert 'at start: 1.0' in text
+    assert 'changes in range: 1' in text
+
+
+def test_history_without_cache(context, monkeypatch):
+    def no_answer(*args):
+        raise CacheError('cache not connected')
+
+    # a device refuses to have its methods replaced, its class does not
+    monkeypatch.setattr(type(context.session.cache), 'history', no_answer)
+    with pytest.raises(ToolError, match='did not answer.*may be down'):
+        mcp_tools.get_history(context, device='T_empty')
+    monkeypatch.setattr(context.session, 'cache', None)
+    with pytest.raises(ToolError, match='no cache connection: history is '
+                                        'unavailable'):
+        mcp_tools.get_history(context, device='T_empty')
+
+
+def test_history_of_device_without_value(context):
+    with pytest.raises(ToolError, match='Exp is not readable'):
+        mcp_tools.get_history(context, device='Exp')
+
+
+@pytest.mark.parametrize('arguments, error', [
+    ({}, 'device is required'),
+    ({'device': 'tmp1'}, 'did you mean: temp1'),
+    ({'device': 'temp1', 'key': 'password'}, "unknown key 'password'"),
+    ({'device': 'temp1', 'points': 0}, 'points must be'),
+    ({'device': 'temp1', 'cursor': 'abc'}, 'invalid cursor'),
+    ({'device': 'temp1', 'points': 501}, 'points must be'),
+    ({'device': 'temp1', 'points': True}, 'points must be'),
+    ({'device': 'temp1', 'from': 'yesterday'}, "cannot read from="),
+    ({'device': 'temp1', 'from': 'now', 'to': '-1h'}, 'from must be before'),
+])
+def test_history_bad_arguments(context, arguments, error):
+    with pytest.raises(ToolError, match=error):
+        mcp_tools.get_history(context, **arguments)
+
+
+def test_get_history_on_daemon(client):
+    load_setup(client, 'daemontest')
+    client.run_and_wait('maw(dm1, 1); maw(dm1, 2)')
+
+    # the daemon sends cache updates from a queue: the last one may need
+    # a moment to arrive in the history
+    for _ in range(50):
+        is_error, text = _call_tool('get_history', {'device': 'dm1',
+                                                    'from': '-5m'})
+        if re.search(r'last: 2(\.0+)? at ', text):
+            break
+        time.sleep(0.1)
+    assert not is_error, text
+    assert text.startswith('# get_history | dm1/value |')
+    assert 'unit: mm' in text
+    assert re.search(r'last: 2(\.0+)? at ', text), text
+
+    is_error, text = _call_tool('get_history', {'device': 'dm1',
+                                                'key': 'password'})
+    assert is_error
