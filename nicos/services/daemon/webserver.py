@@ -13,6 +13,8 @@ from aiohttp import WSMsgType, web
 from nicos.protocols.daemon import CloseConnection, ProtocolError, \
     websocket as wire
 from nicos.services.daemon.handler import ConnectionHandler
+from nicos.services.daemon.mcp import McpEndpoint
+from nicos.services.daemon.mcp_tools import TOOLS as MCP_TOOLS
 from nicos.utils import createThread
 
 OUTGOING_BYTES_LIMIT = 100 * 1024 * 1024
@@ -56,6 +58,8 @@ class Server:
         app = web.Application()
         app.router.add_get(wire.WS_PATH, self.websocket)
         app.router.add_get('/healthz', self.health)
+        self.mcp = McpEndpoint(self.daemon, MCP_TOOLS)
+        app.router.add_post('/mcp', self.mcp_request)
         self.runner = web.AppRunner(app)
 
         async def setup():
@@ -77,10 +81,18 @@ class Server:
     async def health(self, request):
         return web.Response(text='ok')
 
-    async def websocket(self, request):
+    def _check_origin(self, request):
+        """Reject cross-origin requests, e.g. from a web page in a browser."""
         origin = request.headers.get('Origin')
         if origin and urlsplit(origin).netloc != request.host:
-            raise web.HTTPForbidden(text='cross-origin WebSocket denied')
+            raise web.HTTPForbidden(text='cross-origin request denied')
+
+    async def mcp_request(self, request):
+        self._check_origin(request)
+        return await self.mcp.handle(request)
+
+    async def websocket(self, request):
+        self._check_origin(request)
         host = request.remote or ''
         offered = [part.strip() for part in
                    request.headers.get('Sec-WebSocket-Protocol', '').split(',')]
