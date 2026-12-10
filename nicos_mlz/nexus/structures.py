@@ -34,6 +34,7 @@ nounit = NXAttribute('', 'string')
 aa = NXAttribute('AA', 'string')
 mm = NXAttribute('mm', 'string')
 deg = NXAttribute('deg', 'string')
+hz = NXAttribute('Hz', 'string')
 
 signal = NXAttribute(1, 'int')
 axis0 = NXAttribute(0, 'int')
@@ -42,6 +43,16 @@ axis2 = NXAttribute(2, 'int')
 axis3 = NXAttribute(3, 'int')
 
 mass_density = NXAttribute('g/cm^3', 'string')
+grams = NXAttribute('g', 'string')
+
+
+def BeamStop(device):
+    return {
+        'description': ConstDataset('rectangular', 'string'),
+        'x': DeviceDataset(f'{device}_xax'),
+        'y': DeviceDataset(f'{device}_yax'),
+        # 'status': DeviceDataset('bs1'),
+    }
 
 
 def LocalContact():

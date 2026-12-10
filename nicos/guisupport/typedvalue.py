@@ -38,6 +38,13 @@ from nicos.guisupport.utils import DoubleValidator
 from nicos.guisupport.widget import NicosWidget, PropDef
 from nicos.protocols.cache import cache_dump, cache_load
 
+# Number of digits which are shown if there was no explicit formatting string
+# given (for example, if this value is 4, a number of 651.12042 will be shown as
+# 651.1, a number of 1.23876 will be shown as 1.238
+NUMBER_SHOWN_DIGITS = 4
+
+# Formatting string generated from NUMBER_SHOWN_DIGITS
+FMTSTR = f'%.{NUMBER_SHOWN_DIGITS}g'
 
 class DeviceValueEdit(NicosWidget, QWidget):
 
@@ -209,25 +216,19 @@ def create(parent, typ, curvalue, fmtstr='', unit='',
     if isinstance(typ, params.oneof):
         if allow_buttons and len(typ.vals) <= 3:
             return ButtonWidget(parent, typ.vals)
-        return ComboWidget(parent, typ.vals, curvalue)
+        return ComboWidget(parent, typ, curvalue)
+    elif isinstance(typ, params.oneof_or):
+        return ComboWidget(parent, typ, curvalue, editable=True)
     elif isinstance(typ, params.oneofdict):
         if allow_buttons and len(typ.vals) <= 3:
             return ButtonWidget(parent, list(typ.vals.values()))
-        return ComboWidget(parent, list(typ.vals.values()), curvalue)
+        return ComboWidget(parent, params.oneof(*typ.vals.values()), curvalue)
     elif isinstance(typ, params.oneofdict_or):
-        inner = create(parent, typ.conv, curvalue, fmtstr, unit,
-                       allow_buttons, allow_enter, client, valinfo)
-        if allow_buttons and len(typ.named_vals) <= 3:
-            selector = ButtonWidget(parent, typ.named_vals)
-            return OneofdictOrWidget(parent, inner, selector, buttons=True)
-        else:
-            for (name, value) in typ.named_vals.items():
-                if value == curvalue:
-                    curvalue = name
-                    break
-            selector = ComboWidget(parent, list(typ.named_vals), curvalue,
-                                   add_other=True)
-            return OneofdictOrWidget(parent, inner, selector, buttons=False)
+        if isinstance(typ.conv, (params.listof, params.setof, params.tupleof)):
+            inner = create(parent, typ.conv, curvalue, fmtstr, unit,
+                           allow_buttons, allow_enter, client, valinfo)
+            return OneofdictOrTupleWidget(parent, typ, inner, curvalue)
+        return OneofdictOrWidget(parent, typ, curvalue)
     elif isinstance(typ, params.none_or):
         return CheckWidget(parent, typ.conv, curvalue, client)
     elif isinstance(typ, params.nonzero):
@@ -241,23 +242,23 @@ def create(parent, typ, curvalue, fmtstr='', unit='',
     elif typ == params.limits:
         return LimitsWidget(parent, curvalue, client, allow_enter=allow_enter)
     elif isinstance(typ, params.floatrange):
-        edw = EditWidget(parent, float, curvalue, fmtstr or '%.4g',
+        edw = EditWidget(parent, float, curvalue, fmtstr or FMTSTR,
                          minmax=(typ.fr, typ.to), allow_enter=allow_enter)
-        annotation = '(range: %.5g to %.5g)' % (typ.fr, typ.to) \
-            if typ.to is not None else '(must be >= %.5g)' % typ.fr
+        annotation = f'(range: {FMTSTR} to {FMTSTR})' % (typ.fr, typ.to) \
+            if typ.to is not None else f'(must be >= {FMTSTR})' % typ.fr
         return AnnotatedWidget(parent, edw, annotation)
     elif isinstance(typ, params.intrange):
         edw = SpinBoxWidget(parent, curvalue, (typ.fr, typ.to),
-                            fmtstr=fmtstr or '%.4g', allow_enter=allow_enter)
+                            fmtstr=fmtstr or FMTSTR, allow_enter=allow_enter)
         return AnnotatedWidget(parent, edw, '(range: %d to %d)' %
                                (typ.fr, typ.to))
     elif typ in (int, float, str, params.string):
-        return EditWidget(parent, typ, curvalue, fmtstr or '%.4g',
+        return EditWidget(parent, typ, curvalue, fmtstr or FMTSTR,
                           allow_enter=allow_enter)
     elif typ in (bool, params.boolean):
         if allow_buttons:
             return ButtonWidget(parent, [True, False])
-        return ComboWidget(parent, [True, False], curvalue)
+        return ComboWidget(parent, params.oneof(True, False), curvalue)
     elif typ == params.vec3:
         return MultiWidget(parent, (float, float, float), curvalue, client,
                            allow_enter=allow_enter)
@@ -286,7 +287,7 @@ def create(parent, typ, curvalue, fmtstr='', unit='',
         return DictOfWidget(parent, typ.keyconv, typ.valconv, curvalue,
                             client, allow_enter=allow_enter)
     elif typ == SXTalCellType:
-        return TableWidget(parent, float, curvalue.rmat.T.round(10), '%.4g',
+        return TableWidget(parent, float, curvalue.rmat.T.round(10), FMTSTR,
                            client, allow_enter=allow_enter)
     elif typ == list:
         if curvalue:
@@ -355,6 +356,29 @@ class MultiWidget(QWidget):
 class LimitsWidget(MultiWidget):
 
     def __init__(self, parent, curvalue, client, allow_enter=False):
+        # MultiWidget.__init__ calls create() for the two float values. Since no
+        # fmtstr is passed, the default '%.4g' will be used for both.
+        # This can lead to the unintuitive behaviour that the values proposed by
+        # the "Adjust Limits" dialog are outside the actual limits, and trying
+        # to apply them with "OK" leads to an error. Therefore, we round the
+        # limits manually before passing (lower limit gets rounded up to
+        # NUMBER_SHOWN_DIGITS digits, upper limit gets rounded down to
+        # NUMBER_SHOWN_DIGITS digits).
+
+        # Determine the order of magnitude for the current values
+        order_min = 0
+        if curvalue[0] != 0: # log10 is not defined for 0
+            order_min = np.ceil(np.log10(abs(curvalue[0])))
+
+        order_max = 0
+        if curvalue[1] != 0: # log10 is not defined for 0
+            order_max = np.ceil(np.log10(abs(curvalue[1])))
+
+        corr_min = 10**(NUMBER_SHOWN_DIGITS - order_min)
+        corr_max = 10**(NUMBER_SHOWN_DIGITS - order_max)
+        curvalue = (np.ceil(curvalue[0] * corr_min) / corr_min,
+                    np.floor(curvalue[1] * corr_max) / corr_max)
+
         MultiWidget.__init__(self, parent, (float, float), curvalue, client,
                              allow_enter=allow_enter)
         self._layout.addWidget(QLabel('from', self), 0, 0)
@@ -393,59 +417,90 @@ class ComboWidget(QComboBox):
     valueModified = pyqtSignal()
     valueChosen = pyqtSignal(object)
 
-    def __init__(self, parent, values, curvalue, add_other=False):
+    def __init__(self, parent, valuetype, curvalue, editable=False):
         QComboBox.__init__(self, parent)
-        self._values = values
-        self._textvals = list(map(str, self._values))
-        self._add_other = add_other
-        if add_other:
-            self._values.append(Ellipsis)
-            self._textvals.append('<other value>')
+        self.setEditable(editable)
+        self._conv = valuetype.conv if hasattr(valuetype, 'conv') \
+            else (lambda v: v)
+        self._textvals = [str(k) for k in valuetype.vals]
         self.addItems(self._textvals)
+        self._values = list(valuetype.vals.values()) \
+            if isinstance(valuetype, params.oneofdict_or) else list(valuetype.vals)
         if curvalue in self._values:
             self.setCurrentIndex(self._values.index(curvalue))
-        elif add_other:
-            self.setCurrentIndex(len(self._values) - 1)
-        self.currentIndexChanged['int'].connect(
-            lambda idx: self.valueModified.emit())
+        else:
+            self.setCurrentText(str(curvalue))
+        self.currentTextChanged.connect(
+            lambda t: self.valueModified.emit() if t else None)
+        if editable:
+            self.lineEdit().returnPressed.connect(self.on_returnPressed)
 
     def getValue(self):
-        return self._values[self._textvals.index(self.currentText())]
+        if self.currentText() in self._textvals:
+            return self._conv(self._values[self._textvals.index(self.currentText())])
+        return self._conv(self.currentText())
+
+    def on_returnPressed(self):
+        try:
+            value = self.getValue()
+        except ValueError:
+            return
+        self.valueChosen.emit(value)
 
 
-class OneofdictOrWidget(QWidget):
+class OneofdictOrWidget(ComboWidget):
+
+    def __init__(self, parent, valuetype, curvalue):
+        ComboWidget.__init__(self, parent, valuetype, curvalue, True)
+
+    def getValue(self):
+        if self.currentText() in self._textvals:
+            return self.currentText()
+        return self._conv(self.currentText())
+
+
+class OneofdictOrTupleWidget(QWidget):
 
     valueModified = pyqtSignal()
     valueChosen = pyqtSignal(object)
 
-    def __init__(self, parent, inner, selector, buttons):
+    def __init__(self, parent, valuetype, inner, curvalue):
         QWidget.__init__(self, parent)
+        self._names = list(valuetype.vals)
         self._inner = inner
-        self._selector = selector
+        self._selector = QComboBox(self)
+        self._selector.addItems(self._names + ['<other value>'])
+        idx = len(self._names)
+        for i, value in enumerate(valuetype.vals.values()):
+            if value == curvalue:
+                idx = i
+                break
+        self._selector.setCurrentIndex(idx)
+        inner.setVisible(idx == len(self._names))
 
         layout = self._layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
-        inner.valueModified.connect(self.valueModified)
-        inner.valueChosen.connect(self.valueChosen)
-        if not buttons:
-            selector.valueModified.connect(self.on_selector_valueModified)
-            inner.setVisible(selector.getValue() is Ellipsis)
-        else:
-            selector.valueChosen.connect(self.valueChosen)
-        layout.addWidget(selector)
+        layout.addWidget(self._selector)
         layout.addWidget(inner)
         self.setLayout(layout)
 
-    def on_selector_valueModified(self):
-        val = self._selector.getValue()
-        self._inner.setVisible(val is Ellipsis)
+        self._selector.currentIndexChanged['int'].connect(
+            self.on_selector_currentIndexChanged)
+        inner.valueModified.connect(self.valueModified)
+        inner.valueChosen.connect(self.valueChosen)
+
+    def on_selector_currentIndexChanged(self, idx):
+        self._inner.setVisible(idx == len(self._names))
         self.valueModified.emit()
 
     def getValue(self):
-        val = self._selector.getValue()
-        if val is Ellipsis:
-            return self._inner.getValue()
-        return val
+        idx = self._selector.currentIndex()
+        if idx < len(self._names):
+            return self._names[idx]
+        return self._inner.getValue()
+
+    def setFocus(self):
+        self._selector.setFocus()
 
 
 class ButtonWidget(QWidget):
@@ -477,7 +532,7 @@ class EditWidget(QLineEdit):
     valueModified = pyqtSignal()
     valueChosen = pyqtSignal(object)
 
-    def __init__(self, parent, typ, curvalue, fmtstr='%.4g', minmax=None,
+    def __init__(self, parent, typ, curvalue, fmtstr=FMTSTR, minmax=None,
                  allow_enter=False):
         QLineEdit.__init__(self, parent)
         self._typ = typ
@@ -512,7 +567,7 @@ class SpinBoxWidget(QSpinBox):
     valueModified = pyqtSignal()
     valueChosen = pyqtSignal(object)
 
-    def __init__(self, parent, curvalue, minmax, fmtstr='%.4g',
+    def __init__(self, parent, curvalue, minmax, fmtstr=FMTSTR,
                  allow_enter=False):
         QSpinBox.__init__(self, parent)
         self.setRange(minmax[0], minmax[1])

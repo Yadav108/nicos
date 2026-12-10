@@ -41,6 +41,7 @@ dependencies = [
     "platformdirs>=2.5.4",
     "psutil>=2.0",
     "pyzmq>=13.1.0",
+    "regex>=2024.11.6",
     "rsa>=3.1.2",
     "scipy>=0.9.0",
     "tomlkit>=0.8.0",

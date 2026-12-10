@@ -17,7 +17,7 @@ devices = dict(
     ),
     image = device('nicos_mlz.spodi.devices.VirtualImage',
         description = 'Image data device',
-        datafile='nicos_demo/vspodi/data/run099999.ctxt',
+        datafile='nicos_virt_mlz/spodi/data/run099999.ctxt',
         fmtstr = '%d',
         pollinterval = None,
         size = (80, 256),
@@ -70,9 +70,9 @@ devices = dict(
     ),
     detsampledist = device('nicos.devices.generic.ManualMove',
         description = 'Distance between sample and detector',
-        default = 1.117,
-        abslimits = (1.117, 1.117),
-        unit = 'm',
+        default = 1117,
+        abslimits = (1117, 1117),
+        unit = 'mm',
     ),
 )
 

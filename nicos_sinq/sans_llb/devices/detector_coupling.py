@@ -20,10 +20,12 @@
 #   Artur Glavic <artur.glavic@psi.ch>
 #
 # *****************************************************************************
-from nicos.core import Attach, floatrange, LimitError, Moveable, Param, PositionError
+from nicos.core import Attach, LimitError, Moveable, Param, PositionError, \
+    floatrange
+from nicos.core.status import NOTREACHED, OK
 from nicos.devices.generic import BaseSequencer
-from nicos.devices.generic.sequence import SeqWait, SequenceItem, SeqNOP
-from nicos.core.status import OK, NOTREACHED
+from nicos.devices.generic.sequence import SeqNOP, SequenceItem, SeqWait
+
 
 class SeqMove(SequenceItem):
     """
@@ -178,13 +180,13 @@ class SansLlbCoupledDetectors(BaseSequencer):
         # check if any detector was moved separately from expected targets
         target_x, target_y, target_z = self._calc_destinations()
         text = f'L/H: {self.low_high_ratio}'
-        if abs(self._attached_high_angle_x.read()-target_x)>1.0:
+        if abs(self._attached_high_angle_x.read(maxage)-target_x)>1.0:
             status = NOTREACHED
             text += ' | x off trgt'
-        if abs(self._attached_high_angle_y.read()-target_y)>1.0:
+        if abs(self._attached_high_angle_y.read(maxage)-target_y)>1.0:
             status = NOTREACHED
             text += ' | y off trgt'
-        if abs(self._attached_high_angle_z.read()-target_z)>1.0:
+        if abs(self._attached_high_angle_z.read(maxage)-target_z)>1.0:
             status = NOTREACHED
             text += ' | z off trgt'
         return status, text

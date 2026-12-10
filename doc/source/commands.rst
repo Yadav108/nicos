@@ -192,11 +192,16 @@ On-line analysis commands
 .. autofunction:: center_of_mass
 .. autofunction:: root_mean_square
 .. autofunction:: fwhm
+.. autofunction:: fit
 .. autofunction:: poly
 .. autofunction:: gauss
+.. autofunction:: lorentz
+.. autofunction:: voigt
+.. autofunction:: pearson
 .. autofunction:: findpeaks
 .. autofunction:: center
 .. autofunction:: checkoffset
+.. autofunction:: ListFitters
 
 Triple-axis commands
 --------------------

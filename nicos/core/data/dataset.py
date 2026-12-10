@@ -22,7 +22,8 @@
 # *****************************************************************************
 
 """Dataset classes."""
-
+import json
+import time
 from collections import namedtuple
 from math import sqrt
 from threading import Lock
@@ -61,7 +62,7 @@ class BaseDataset:
     settype = UNKNOWN
     countertype = UNKNOWN
 
-    def __init__(self, **kwds):
+    def __init__(self, info='', userinfo='', **kwds):
         # Unique id of the scan.
         self.uid = uuid4()
 
@@ -112,8 +113,11 @@ class BaseDataset:
         # Sink handlers involved in this dataset.
         self.handlers = []
 
+        # A nicos-generated "info string" for this dataset.
+        self.info = '' if info is None else info
+
         # A user-defined "info string" for this dataset.
-        self.info = ''
+        self.userinfo = '' if userinfo is None else userinfo
 
         # A lock to suppress updates to valuestats from the cacheCallback in
         # the datamanager
@@ -148,6 +152,10 @@ class BaseDataset:
 
                     # mean = t1 / t0
                     # stdev = sqrt(abs(t2 / t0 - t1 ** 2 / t0 ** 2))
+
+    @property
+    def combinedinfo(self):
+        return ' - '.join(info for info in [self.userinfo, self.info] if info)
 
     @property
     def valuestats(self):
@@ -221,6 +229,12 @@ class PointDataset(BaseDataset):
         #: A dictionary of (devname, key) -> (value, str_value, unit, category).
         #: Keys are usually parameters or 'value', 'status'.
         self.metainfo = {}
+
+        # Mapping for experiment metadata (for e.g. the catalogue).
+        # Dictionary with two dict entries 'devs' and 'constants'.
+        # Both contain metadata names mapped to dev(.param) entries (devs) or
+        # constant values (constants).
+        self.metamapping = {}
 
         BaseDataset.__init__(self, **kwds)
 
@@ -320,6 +334,13 @@ class ScanDataset(BaseDataset):
         return self.subsets[0].metainfo
 
     @property
+    def metamapping(self):
+        """The metamapping is the same as for the first datapoint or subscan."""
+        if not self.subsets:
+            raise ProgrammingError('metamapping is not available without points')
+        return self.subsets[0].metamapping
+
+    @property
     def devvaluelists(self):
         """List of all subset devvaluelist. """
         return [subset.devvaluelist for subset in self.subsets
@@ -399,7 +420,7 @@ class ScanData:
         else:
             self.uid = str(dataset.uid)
             self.started = localtime(dataset.started)
-            self.scaninfo = dataset.info
+            self.scaninfo = dataset.combinedinfo
             self.counter = dataset.counter
             self.filepaths = dataset.filepaths
             self.xindex = dataset.xindex
@@ -440,3 +461,33 @@ class ScanData:
     @lazy_property
     def yunits(self):
         return [v.unit for v in self.yvalueinfo]
+
+    def to_json(self):
+        return json.dumps({
+            'uid': self.uid,
+            'started': time.strftime("%Y-%m-%dT%H:%M:%S%z", self.started),
+            'scaninfo': self.scaninfo,
+            'counter': self.counter,
+            'filepaths': self.filepaths,
+            'xindex': self.xindex,
+            'envvalues': self.envvalues,
+            'chain': self.chain,
+
+            'xvalueinfo': [
+                {'name': v.name, 'unit': v.unit}
+                for v in self.xvalueinfo
+            ],
+            'yvalueinfo': [
+                {'name': v.name, 'unit': v.unit}
+                for v in self.yvalueinfo
+            ],
+
+            'headerinfo': self.headerinfo,
+            'xresults': self.xresults,
+            'yresults': self.yresults,
+
+            'xnames': self.xnames,
+            'xunits': self.xunits,
+            'ynames': self.ynames,
+            'yunits': self.yunits,
+        })

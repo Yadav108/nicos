@@ -20,8 +20,7 @@ main_window = tabbed(
             ),
         ),
         ('Experiment Info',
-         panel('nicos.clients.gui.panels.expinfo.ExpInfoPanel', dockpos='left',
-               sample_panel=panel('nicos.clients.gui.panels.setup_panel.SXTalSamplePanel'))),
+         panel('nicos.clients.gui.panels.expinfo.ExpInfoPanel', dockpos='left')),
         ('NICOS devices',
          panel('nicos.clients.gui.panels.devices.DevicesPanel', icons=True,
                dockpos='right')),
@@ -42,6 +41,8 @@ windows = [
            panel('nicos.clients.gui.panels.live.LiveDataPanel')),
     window('PLC', 'table',
            panel('nicos_mlz.gui.plcpanel.PlcDeviceControlPanel')),
+    window('Watchdog config', 'errors',
+           panel('nicos.clients.gui.panels.watchdog.WatchdogPanel')),
 ]
 
 tools = [

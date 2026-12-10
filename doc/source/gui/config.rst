@@ -43,7 +43,7 @@ A small example configuration file looks like this:
    tools = [
        tool('Calculator', 'nicos.clients.gui.tools.calculator.CalculatorTool'),
        tool('Report NICOS bug', 'nicos.clients.gui.tools.website.WebsiteTool',
-            url='http://forge.frm2.tum.de/redmine/projects/nicos/issues/new'),
+            url='https://forge.frm2.tum.de/redmine/projects/nicos/issues/new'),
    ]
 
    options = {
@@ -390,19 +390,19 @@ Nicos includes a comprehensive set of Panels for most general use cases:
      :alt: sample panel
      :align: center
 
-.. autoclass:: nicos.clients.gui.panels.setup_panel.TasSamplePanel()
-     :no-members:
+     Standard sample parameter input
 
 .. figure:: tassamplepanel.png
      :alt: TAS sample panel
      :align: center
 
-.. autoclass:: nicos.clients.gui.panels.setup_panel.SXTalSamplePanel()
-     :no-members:
+     TAS sample parameter input
 
 .. figure:: sxtalsamplepanel.png
      :alt: SXT sample panel
      :align: center
+
+     Single crystal sample parameter input
 
 
 Auxiliary windows

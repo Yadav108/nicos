@@ -12,7 +12,7 @@ devices = dict(
         filemode = 0o440,
     ),
     nxsink_s = device('nicos_mlz.nexus.NexusSink',
-        templateclass = 'nicos_mlz.nexus.templates.TomoTemplateProvider',
+        templateclass = 'nicos.nexus.templates.TomoTemplateProvider',
         filenametemplate = ['%(scancounter)07d.nxs'],
         settypes = {'scan'},  # 'subscan', },
         filemode = 0o440,

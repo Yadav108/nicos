@@ -59,8 +59,8 @@ from nicos.devices.cacheclient import CacheClient, CacheLockError, \
 from nicos.devices.instrument import Instrument
 from nicos.devices.notifiers import Notifier
 from nicos.protocols.cache import FLAG_NO_STORE
-from nicos.utils import fixupScript, formatArgs, formatDocstring, \
-    formatScriptError
+from nicos.utils import assertMapping, fixupScript, formatArgs, \
+     formatDocstring, formatScriptError, merge_dicts
 from nicos.utils.loggers import ColoredConsoleHandler, NicosLogfileHandler, \
     NicosLogger, get_facility_log_handlers, initLoggers
 
@@ -124,6 +124,8 @@ class Session:
         self.current_sysconfig = {}
         # current "alias preferences" config
         self.alias_config = {}
+        # current metadata mapping
+        self.metamapping = {}
         # paths to setup files
         self._setup_paths = [path.join(config.setup_package_path, p.strip(), 'setups')
                              for p in config.setup_subdirs]
@@ -639,6 +641,8 @@ class Session:
                 load_module(modname)
 
             self.configured_devices.update(info['devices'])
+            assertMapping(info['metamapping'])
+            self.metamapping = merge_dicts(self.metamapping, info['metamapping'])
 
             merge_sysconfig(sysconfig, info['sysconfig'])
             devlist.update(info['devices'].items())
@@ -834,6 +838,7 @@ class Session:
         self.alias_config.clear()
         self.loaded_setups = set()
         self.excluded_setups = set()
+        self.metamapping.clear()
         self.explicit_setups = []
         self.user_modules = set()
         for handler in self._log_handlers:
@@ -1424,11 +1429,13 @@ class Session:
         .. note:: The simulation mode is disconnected from cache, therefore no
                   elog events will be sent in simulation mode.
         """
-        if self.cache and self.experiment and self.experiment._elog_enabled:
-            if store:
-                self.cache.put_raw(f'logbook/{eventtype}', data)
-            else:
-                self.cache.put_raw(f'logbook/{eventtype}{FLAG_NO_STORE}', data)
+        if self.cache and self.experiment:
+            self._setMinilog(eventtype, data)
+            if self.experiment._elog_enabled:
+                if store:
+                    self.cache.put_raw(f'logbook/{eventtype}', data)
+                else:
+                    self.cache.put_raw(f'logbook/{eventtype}{FLAG_NO_STORE}', data)
 
     def scriptEvent(self, eventtype, data):
         """Call this when a command/script event happens.
@@ -1460,6 +1467,23 @@ class Session:
                     guessCorrectCommand(self._script_text, True)
             except Exception:
                 pass
+
+    def _setMinilog(self, eventtype, data):
+        if eventtype == 'newexperiment':
+            msg = f"New Proposal {data[0]}"
+        elif eventtype == 'remark':
+            msg = data
+        elif eventtype == 'sample':
+            msg = f"Selected sample {data}"
+        elif eventtype == 'scriptbegin':
+            msg = f"Script {path.basename(data)} started"
+        elif eventtype == 'scriptend' and data != 'setting up NICOS':
+            msg = f"Script {path.basename(data)} ended"
+        elif eventtype == 'scanbegin':
+            msg = f"Started Scan {data.counter}"
+        else:
+            return
+        self.cache.put(self.experiment, 'minilog', (eventtype, msg))
 
     # -- Action logging -------------------------------------------------------
 

@@ -28,7 +28,8 @@ import numpy as np
 
 from nicos import session
 from nicos.core.device import DeviceParInfo, Readable
-from nicos.core.errors import NicosError
+from nicos.core.errors import ProgrammingError
+from nicos.utils import number_types
 
 
 class NexusElementBase:
@@ -79,7 +80,7 @@ class NexusElementBase:
 
     def determineType(self):
         if self.dtype is None:
-            if isinstance(self.value, tuple):
+            if isinstance(self.value, (tuple, list)):
                 if isinstance(self.value[0], int):
                     if self.value[0] < 2**32:
                         self.dtype = 'int32'
@@ -165,14 +166,14 @@ class DeviceAttribute(NXAttribute):
         self.parameter = parameter
         self.dtype = dtype
         self.defaultval = defaultval
-        self.mapping = None
+        self.mapping = mapping
         self.np = 0
         self.doAppend = False
 
     def create(self, name, h5parent, sinkhandler):
         if (self.device, self.parameter) in sinkhandler.dataset.metainfo:
             self.value = \
-                sinkhandler.dataset.metainfo[(self.device, self.parameter)][0]
+                sinkhandler.dataset.metainfo[(self.device, self.parameter)].value
         else:
             self.value = self.defaultval
         if self.mapping is not None:
@@ -210,6 +211,17 @@ class DeviceDataset(NexusElementBase):
                 sinkhandler.startdataset.envvalueinfo)):
             self.doAppend = False
 
+    def _apply_mapping(self):
+        if self.mapping is not None:
+            try:
+                self.value = self.value._replace(value=self.mapping(self.value.value))
+            except Exception as e:
+                session.log.warning(
+                    'NeXus: failed to apply mapping %s for %s %s in NICOS (%s)',
+                    self.mapping, self.device, self.parameter, e)
+                return False
+        return True
+
     def create(self, name, h5parent, sinkhandler):
         self.value = sinkhandler.dataset.metainfo.get(
             (self.device, self.parameter),
@@ -227,23 +239,19 @@ class DeviceDataset(NexusElementBase):
                 #     self.value = DeviceParInfo(dev.status(), '', '', '')
                 else:
                     pinfo = dev.parameters.get(self.parameter)
+                    if pinfo is None:
+                        raise ProgrammingError('No parameter info found.')
                     defaultval = self.defaultval if self.defaultval is not None else pinfo.default
                     pval = getattr(dev, self.parameter, defaultval)
                     self.value = DeviceParInfo(pval, '', pinfo.unit, pinfo.category)
                 self.determineType()
             except Exception as e:
                 session.log.warning(
-                    'NeXus: failed to locate data for %s %s in NICOS (%s)',
+                    "NeXus: failed to locate data for '%s.%s' in NICOS (%s)",
                     self.device, self.parameter, e)
                 return
-        if self.mapping is not None:
-            try:
-                self.value.value = self.mapping(self.value.value)
-            except Exception as e:
-                session.log.warning(
-                    'NeXus: failed to apply mapping %s for %s %s in NICOS (%s)',
-                    str(self.mapping), self.device, self.parameter, e)
-                return
+        if not self._apply_mapping():
+            return
         if self.parameter == 'value':
             self.testAppend(sinkhandler)
         if self.dtype == 'string':
@@ -254,18 +262,25 @@ class DeviceDataset(NexusElementBase):
             if self.doAppend:
                 dset = h5parent.create_dataset(name, (1,), maxshape=(None,),
                                                dtype=self.dtype)
+            elif self.parameter != 'value' and not isinstance(
+               self.value.value, number_types):
+                s = len(self.value.value)
+                dset = h5parent.create_dataset(name, (s,), maxshape=(s,),
+                                               dtype=self.dtype)
             else:
                 dset = h5parent.create_dataset(name, (1,), dtype=self.dtype)
-            dset[0] = self.value.value
+            dset[...] = self.value.value
             if 'units' not in self.attrs:
                 if self.parameter in ['target']:
-                    try:
-                        inf = session.getDevice(self.device).info()
-                        self.attrs['units'] = NXAttribute(inf[0][3], 'string')
-                    except NicosError:
-                        pass
-                elif len(self.value) > 2:
-                    dset.attrs['units'] = np.bytes_(self.value.unit)
+                    if self.value.unit != 'main':
+                        self.attrs['units'] = self.value.unit
+                    else:
+                        for inf in session.getDevice(self.device).info():
+                            if inf.key == 'value':
+                                self.attrs['units'] = inf.info.unit
+                                break
+                else:
+                    self.attrs['units'] = self.value.unit
         self.createAttributes(dset, sinkhandler)
 
     def update(self, name, h5parent, sinkhandler, values):
@@ -278,7 +293,8 @@ class DeviceDataset(NexusElementBase):
             dset = h5parent[name]
             if self.dtype != 'string':
                 self.resize_dataset(dset)
-                dset[self.np] = self.value[0]
+                if self._apply_mapping():
+                    dset[self.np] = self.value.value
         else:
             # This data missing is normal
             pass
@@ -298,7 +314,7 @@ class DeviceDataset(NexusElementBase):
         for dev, val in zip(devinfo, values):
             if dev.name == self.device:
                 self.resize_dataset(dset)
-                dset[self.np] = val
+                dset[self.np] = self.mapping(val) if self.mapping else val
 
     def scanlink(self, name, sinkhandler, h5parent, linkroot):
         for dev in sinkhandler.dataset.devices:
@@ -344,8 +360,7 @@ class DetectorDataset(NexusElementBase):
     def update(self, name, h5parent, sinkhandler, values):
         dset = h5parent[name]
         if self.nicosname == 'mode':
-            m = list(sinkhandler.startdataset.preset.keys())[0]
-            if m == 't':
+            if list(sinkhandler.startdataset.preset.keys())[0] == 't':
                 mode = 'timer'
             else:
                 mode = 'monitor'
@@ -368,12 +383,11 @@ class DetectorDataset(NexusElementBase):
     def results(self, name, h5parent, sinkhandler, results):
         dset = h5parent[name]
         if self.nicosname == 'mode':
-            m = list(sinkhandler.startdataset.preset.keys())[0]
-            if m == 't':
+            if list(sinkhandler.startdataset.preset.keys())[0] == 't':
                 mode = 'timer'
             else:
                 mode = 'monitor'
-                dset[0] = np.bytes_(mode)
+            dset[0] = np.bytes_(mode)
         elif self.nicosname == 'preset':
             mp = sinkhandler.startdataset.preset.values()
             dset[0] = list(mp)[0]

@@ -40,7 +40,7 @@ from nicos.core import MASTER, SIMULATION, Attach, ConfigurationError, \
     dictof, listof, mailaddress, none_or, oneof, usermethod
 from nicos.core.acquire import DevStatistics
 from nicos.core.data import DataManager
-from nicos.core.params import expanded_path, nonemptystring, subdir
+from nicos.core.params import expanded_path, nonemptystring, subdir, tupleof
 from nicos.devices.sample import Sample
 from nicos.utils import DEFAULT_FILE_MODE, createThread, disableDirectory, \
     enableDirectory, ensureDirectory, expandTemplate, grp, lazy_property, \
@@ -49,7 +49,7 @@ from nicos.utils.compression import zipFiles
 from nicos.utils.emails import sendMail
 from nicos.utils.ftp import ftpUpload
 from nicos.utils.loggers import ELogHandler
-from nicos.utils.user import splitUsers, combineUsers
+from nicos.utils.user import combineUsers, splitUsers
 
 
 class Experiment(Device):
@@ -107,6 +107,9 @@ class Experiment(Device):
         'elog_hidden':    Param('True if the events sent to the electronic '
                                 'logbook should be hidden by default',
                                 type=bool, default=False, settable=True),
+        'minilog':        Param('Condensed representation of important elog '
+                                'events as a tuple of (event, short message)',
+                                type=tupleof(str, str), settable=True),
         'scripts':        Param('Stack of currently executed scripts',
                                 type=listof(str), settable=True, internal=True,
                                 no_sim_restore=True),
@@ -187,6 +190,8 @@ class Experiment(Device):
     datamanager_class = DataManager
 
     _proposal_thds = {}  # mapping of proposal => FinishExperiment thread
+
+    _elog_enabled = False
 
     def doPreinit(self, mode):
         self.__dict__['data'] = self.datamanager_class()
@@ -705,7 +710,7 @@ class Experiment(Device):
         self.proposalpath = self.proposalpath_of(proposal)
         # newSample also (re-)creates all needed dirs
         # TODO: apply more properties from the sample if present
-        self.sample.new({'name': propinfo.get('default_sample', '')})
+        self.sample.new({'samplename': propinfo.get('default_sample', '')})
 
         # debug output
         self.log.info('experiment directory is now %s', self.proposalpath)
@@ -1319,7 +1324,7 @@ class ImagingExperiment(Experiment):
         self._clearImgPaths()
 
     def newSample(self, parameters):
-        self.sampledir = safeName(parameters.get('name', ''))
+        self.sampledir = safeName(parameters.get('samplename', ''))
         Experiment.newSample(self, parameters)
 
         self.log.debug('new sample path: %s', self.samplepath)

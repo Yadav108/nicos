@@ -9,4 +9,6 @@ includes = [
     'nguide',
     'rc',
     'reactor',
+    'monochromator',
+    'detector',
 ]

@@ -344,8 +344,8 @@ class PowerSupply(HasTimeout, RampActuator):
 
     def doPoll(self, n, maxage):
         if n % 5 == 0:
-            self._pollParam('voltage', 1)
-            self._pollParam('current', 1)
+            self._pollParam('voltage', 5)
+            self._pollParam('current', 5)
 
 
 def parse_mapping(mapping):
@@ -829,6 +829,19 @@ class VectorInput(AnalogInput):
 
     def doRead(self, maxage=0):
         return list(self._dev.value)
+
+
+class SpectrumInput(VectorInput):
+
+    parameters = {
+        'xticks': Param(
+            'X axis values for corresponding value data',
+            type=listof(float), unit='', category='general',
+        ),
+    }
+
+    def doReadXticks(self):
+        return list(self._dev.xTicks)
 
 
 class VectorInputElement(AnalogInput):

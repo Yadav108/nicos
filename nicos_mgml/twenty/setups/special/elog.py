@@ -1,8 +1,9 @@
 description = 'setup for the electronic logbook'
 group = 'special'
 
-# If you want to use the electronic logbook, make sure the "system" setup has
-# also a cache configured.
+sysconfig = dict(
+    cache = None,
+)
 
 devices = dict(
     LogbookHtml = device('nicos.services.elog.handler.html.Handler'),
@@ -10,6 +11,6 @@ devices = dict(
     Logbook = device('nicos.services.elog.Logbook',
         handlers = ['LogbookHtml', 'LogbookText'],
         prefix = 'logbook/',
-        cache = 'kfes64.troja.mff.cuni.cz:14869',
+        cache = '20t.mgml:14869',
     ),
 )

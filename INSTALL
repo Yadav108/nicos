@@ -162,7 +162,6 @@ where 'distro' stands for:
 
      - focal (Ubuntu 20.04)
      - jammy (Ubuntu 22.04)
-     - bullseye (Debian 11)
      - bookworm (Debian 12)
      - trixie (Debian 13)
 

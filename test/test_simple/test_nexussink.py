@@ -64,7 +64,7 @@ class TestNexusSink:
         exp._setROParam('dataroot', dataroot)
         exp._setROParam('forcescandata', True)
         exp.new(1234, user='testuser', localcontact=exp.localcontact)
-        exp.sample.new({'name': 'GurkenOxid'})
+        exp.sample.new({'samplename': 'GurkenOxid'})
         assert path.abspath(exp.datapath) == path.abspath(
             path.join(config.nicos_root, self.datadir, year, 'p1234',
                       'data'))
@@ -106,8 +106,14 @@ class TestNexusSink:
                 'title': DeviceDataset('Exp', 'title2',
                                        defaultval='Default title'),
                 'definition': ConstDataset('NXmonopd', 'string'),
+                'power': ConstDataset(19, 'float', units='MW'),
+                'highint': DeviceAttribute('Exp', 'high_int', defaultval=[2**34]),
+                'lowint': DeviceAttribute('Exp', 'low_int', defaultval=(2,)),
                 'sry': DeviceDataset('sry',
                                      units=NXAttribute('deg', 'string')),
+                'sry_shifted': DeviceDataset('sry', mapping=lambda x: x + 1,
+                                             units=NXAttribute('deg', 'string')),
+                'sry_target': DeviceDataset('sry', parameter='target'),
             },
         }
         session.experiment.update(title='GurkenTitle')
@@ -132,12 +138,29 @@ class TestNexusSink:
             assert ds[0] == 23.7
             assert ds.attrs['units'] == b'deg'
 
+            ds = fin['entry/power']
+            assert ds[0] == 19
+            assert ds.attrs['units'] == b'MW'
+
+            ds = fin['entry']
+            assert ds.attrs['highint'] == [2**34]
+            assert ds.attrs['lowint'] == [2]
+
+            ds = fin['entry/sry_target']
+            assert ds[0] == 23.7
+            assert ds.attrs['units'] == b'deg'
+
+            ds = fin['entry/sry_shifted']
+            assert ds[0] == 24.7
+            assert ds.attrs['units'] == b'deg'
+
     def test_Attributes(self, session):
         template = {
             'entry:NXentry': {
                 'title': DeviceAttribute('Exp', 'title'),
                 'title2': DeviceAttribute('Exp', 'title2',
                                           defaultval='Default title'),
+                'title3': DeviceAttribute('Exp', 'title', mapping=lambda x: x[:5]),
                 'units': NXAttribute('mm', 'string'),
             }
         }
@@ -154,16 +177,19 @@ class TestNexusSink:
             g = fin['entry']
             assert g.attrs['title'] == b'GurkenTitle'
             assert g.attrs['title2'] == b'Default title'
+            assert g.attrs['title3'] == b'Gurke'
             assert g.attrs['units'] == b'mm'
 
     def test_Scan(self, session):
         template = {
             'entry:NXentry': {
                 'time': DetectorDataset('timer', 'float32'),
-                'mon': DetectorDataset('mon1', 'uint32'),
+                'mon': DetectorDataset('mon1', 'uint32', description='First in beam'),
                 'counts': ImageDataset(0, 0,
                                        signal=NXAttribute(1, 'int32')),
                 'sry': DeviceDataset('sry'),
+                'sry_shifted': DeviceDataset('sry', mapping=lambda x: x + 1),
+                'sry_target': DeviceDataset('sry', parameter='target'),
             },
             'data:NXdata': {'None': NXScanLink(), }
         }
@@ -184,17 +210,23 @@ class TestNexusSink:
             assert len(ds) == 5
             ds = fin['entry/mon']
             assert len(ds) == 5
+            assert ds.attrs['description'] == b'First in beam'
 
             ds = fin['entry/counts']
             assert len(ds) == 5
 
             ds = fin['data/sry']
             assert len(ds) == 5
-            assert ds[0] == 0
-            assert ds[1] == 1
-            assert ds[2] == 2
-            assert ds[3] == 3
+            assert ds[:].tolist() == [0, 1, 2, 3, 4]
             assert ds.attrs['target'] == b'/entry/sry'
+
+            ds = fin['data/sry_shifted']
+            assert len(ds) == 5
+            assert ds[:].tolist() == [1, 2, 3, 4, 5]
+
+            ds = fin['entry/sry_target']
+            assert ds[0] == 0
+            assert ds.attrs['units'] == b'deg'
 
     def test_Detector(self, session):
         template = {

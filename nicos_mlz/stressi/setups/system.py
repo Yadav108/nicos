@@ -30,7 +30,7 @@ devices = dict(
             'German Engineering Materials Science Centre (GEMS)'
         ],
     ),
-    Sample = device('nicos_mlz.devices.sample.Sample',
+    Sample = device('nicos_mlz.stressi.devices.Sample',
         description = 'The currently used sample',
     ),
     Exp = device('nicos_mlz.devices.experiment.Experiment',
@@ -74,10 +74,10 @@ devices = dict(
         detectors = ['adet'],
         flipimage = True,
     ),
-    nxsink = device('nicos.nexus.NexusSink',
+    nxsink = device('nicos_mlz.nexus.NexusSink',
         templateclass='nicos_mlz.stressi.nexus.StressiTemplateProvider',
         device_mapping = {
-            'instrument': 'Stressi',
+            'instrument': 'stressi',
             'detector': 'image',
         },
         settypes = {'scan', 'subscan', 'point'},

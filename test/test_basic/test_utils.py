@@ -30,11 +30,14 @@ import socket
 import sys
 from datetime import timedelta
 from time import mktime, monotonic, sleep
+from unittest.mock import Mock
 
 import pytest
 
+from nicos.core import Readable, status
 from nicos.core.errors import NicosError
 from nicos.core.sessions.utils import SimClock
+from nicos.core.utils import multiStatus
 from nicos.utils import KEYEXPR_NS, TB_CAUSE_MSG, Repeater, allDays, \
     bitDescription, checkSetupSpec, chunks, closeSocket, comparestrings, \
     expandTemplate, formatDuration, formatExtendedFrame, formatExtendedStack, \
@@ -42,8 +45,50 @@ from nicos.utils import KEYEXPR_NS, TB_CAUSE_MSG, Repeater, allDays, \
     parseConnectionString, parseDuration, parseKeyExpression, \
     readFileCounter, readonlydict, readonlylist, safeName, safeWriteFile, \
     squeeze, tcpSocket, timedRetryOnExcept, tupelize, updateFileCounter
-from nicos.utils.user import combineUsers, splitUsers
 from nicos.utils.timer import Timer
+from nicos.utils.user import combineUsers, extractUser, splitUsers
+
+
+@pytest.fixture
+def status_devices():
+    devices = {}
+    for name, state, text in (
+        ('guide', status.OK, 'aligned'),
+        ('motor', status.BUSY, 'target=10'),
+        ('sensor', status.WARN, 'low signal'),
+        ('idle', status.OK, ''),
+        ('raw', 0, 'raw state'),
+    ):
+        device = Mock(spec=Readable)
+        device.status.return_value = (state, text)
+        devices[name] = device
+    return devices
+
+
+def test_multiStatus_default_filter(status_devices):
+    assert multiStatus(status_devices, maxage=10) == (
+        status.BUSY,
+        'guide=aligned, motor=(target=10), sensor=low signal, raw=raw state',
+    )
+    for device in status_devices.values():
+        device.status.assert_called_once_with(10)
+
+
+@pytest.mark.parametrize(('statefilter', 'expected_text'), [
+    (0, 'guide=aligned, motor=(target=10), sensor=low signal'),
+    (status.OK, 'motor=(target=10), sensor=low signal'),
+    (status.WARN, 'motor=(target=10)'),
+    (status.BUSY, ''),
+])
+def test_multiStatus_explicit_filter(status_devices, statefilter, expected_text):
+    assert multiStatus(status_devices, statefilter=statefilter) == (
+        status.BUSY, expected_text)
+
+
+def test_multiStatus_no_devices():
+    state, text = multiStatus({})
+    assert state == status.UNKNOWN
+    assert text.startswith('no status could be determined')
 
 
 def test_lazy_property():
@@ -209,7 +254,7 @@ def test_retryOnExcept():
     assert x == 0
 
 
-@pytest.fixture()
+@pytest.fixture
 def serversocket():
     """Create a server socket."""
 
@@ -374,11 +419,11 @@ def test_parse_key_expression():
     assert parseKeyExpression('dev.key', False, normalize=lambda s: s)[0] == \
         'dev.key'
 
-    key, expr, _ =  parseKeyExpression('dev.key[0]')
+    key, expr, _ = parseKeyExpression('dev.key[0]')
     assert key == 'dev/key'
     assert eval(expr, {}, {'x': [0]}) == 0
 
-    key, expr, _ =  parseKeyExpression('dev.key[1]')
+    key, expr, _ = parseKeyExpression('dev.key[1]')
     assert key == 'dev/key'
     assert eval(expr, {}, {'x': [0, 1]}) == 1
 
@@ -544,7 +589,7 @@ def test_tupelize():
     assert list(tupelize(ilist[:4], 3)) == [('a', 1, 'b')]
 
 
-@pytest.fixture(scope='function')
+@pytest.fixture
 def nonexistantfile(tmpdir):
     fc1 = str(tmpdir.join('testcounter1'))
     try:
@@ -558,7 +603,7 @@ def nonexistantfile(tmpdir):
         pass
 
 
-@pytest.fixture(scope='function')
+@pytest.fixture
 def filecounterfile(tmpdir):
     fc = str(tmpdir.join('testcounter2'))
     with open(fc, 'w', encoding='utf-8') as f:
@@ -646,8 +691,8 @@ def test_expandTemplateRecursion(expr, expected, defaulted_keys, missing_keys):
 
 
 def test_split_users():
-    assert splitUsers('') == [{'name': ''}]
-    assert splitUsers('Nico Suser') == [{'name': 'Nico Suser'}]
+    assert splitUsers('') == [{'email': ''}]
+    assert splitUsers('Nico Suser') == [{'email': '', 'name': 'Nico Suser'}]
     assert splitUsers('Nico Suser <nico@suser.org>') == [
         {'email': 'nico@suser.org', 'name': 'Nico Suser'}
     ]
@@ -658,19 +703,19 @@ def test_split_users():
         {'affiliation': 'Home', 'email': 'nico@suser.org', 'name': 'Nico Suser'},
     ]
     assert splitUsers('Nico Suser (Home)') == [
-        {'affiliation': 'Home', 'name': 'Nico Suser'},
+        {'email': '', 'affiliation': 'Home', 'name': 'Nico Suser'},
     ]
     assert splitUsers('Nico Suser <nico@suser.org> (Home);') == [
         {'affiliation': 'Home', 'email': 'nico@suser.org', 'name': 'Nico Suser'},
-        {'name': ''},
+        {'email': ''},
     ]
     assert splitUsers('Nico Suser <nico@suser.org> (Home); A. User ') == [
         {'affiliation': 'Home', 'email': 'nico@suser.org', 'name': 'Nico Suser'},
-        {'name': 'A. User'},
+        {'email': '', 'name': 'A. User'},
     ]
     assert splitUsers('Nico Suser <nico@suser.org> (Home);A. User') == [
         {'affiliation': 'Home', 'email': 'nico@suser.org', 'name': 'Nico Suser'},
-        {'name': 'A. User'},
+        {'email': '', 'name': 'A. User'},
     ]
 
 
@@ -691,3 +736,77 @@ def test_combine_users():
         {'affiliation': 'Home', 'name': 'N. User', 'email': 'nico@suser.org'},
         {'name': 'A. User'},
     ]) == 'N. User <nico@suser.org> (Home); A. User'
+
+
+@pytest.mark.parametrize(('user_str', 'user'), [
+    ('', {'email': ''}),
+    ('john@doe.org', {'email': 'john@doe.org'}),
+    ('john@DOE.org', {'email': 'john@DOE.org'}),
+    ('john@doe.org (affiliation)',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    (' john@doe.org (affiliation)',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('<john@doe.org>', {'email': 'john@doe.org'}),
+    ('<john@doe.org> ()', {'email': 'john@doe.org'}),
+    ('<john@doe.org>()', {'email': 'john@doe.org'}),
+    ('<john@doe.org> (affiliation)',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('<john@doe.org>(affiliation)',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('<john@doe.org>(affiliation) ',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('()<john@doe.org>', {'email': 'john@doe.org'}),
+    ('() <john@doe.org>', {'email': 'john@doe.org'}),
+    ('() <john@doe.org> ', {'email': 'john@doe.org'}),
+    ('(affiliation) <john@doe.org>',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation)<john@doe.org>',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    (' (affiliation) <john@doe.org>',
+     {'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe john@doe.org', {'email': 'john@doe.org', 'name': 'John Doe'}),
+    ('John Doe <john@doe.org> affiliation',
+     {'name': 'John Doe affiliation', 'email': 'john@doe.org'}),
+    ('John Doe <john@doe.org> (affiliation)',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe <john@doe.org> (affiliation (FH))',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation (FH)'}),
+    ('John Doe <john@doe.org> (affiliation (FH) )',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation (FH)'}),
+    ('John Doe(affiliation)<john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe (affiliation)<john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe (affiliation) <john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation) John Doe <john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation)John Doe <john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation)John Doe<john@doe.org>',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation)John <john@doe.org> Doe',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation) John <john@doe.org> Doe',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation) <john@doe.org> John Doe',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation) <john@doe.org>John Doe',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('(affiliation)<john@doe.org>John Doe',
+     {'name': 'John Doe', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe (master) <john@doe.org> (affiliation)',
+     {'name': 'John Doe (master)', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe (master <john@doe.org> (affiliation)',
+     {'name': 'John Doe (master', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe (master <john@doe.org> (affiliation',
+     {'name': 'John Doe (master (affiliation', 'email': 'john@doe.org'}),
+    ('John Doe <<john@doe.org>> (affiliation)',
+     {'name': 'John Doe <>', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe <john@doe.org>> (affiliation)',
+     {'name': 'John Doe >', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+    ('John Doe <john@doe.org (affiliation)',
+     {'name': 'John Doe <', 'email': 'john@doe.org', 'affiliation': 'affiliation'}),
+])
+def test_extract_user(user_str, user):
+    assert extractUser(user_str) == user

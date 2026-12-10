@@ -26,8 +26,7 @@ import time
 import numpy as np
 
 from nicos import session
-from nicos.core import Override, Param, UsageError, oneof, pvname, \
-    status
+from nicos.core import Override, Param, UsageError, oneof, pvname, status
 from nicos.core.constants import MASTER
 from nicos.core.errors import LimitError
 from nicos.core.mixins import CanDisable, HasOffset
@@ -210,7 +209,7 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
                   mandatory=False,
                   userparam=True,
                   default=1),
-        'cached_status':
+        'cached_status_and_msg':
             Param('Last motor status',
                   type=anytype,
                   category='general',
@@ -218,6 +217,14 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
                   mandatory=False,
                   internal=True,
                   default=(status.OK, '')),
+        'suspend_errors':
+            Param('Whether errors are reported or not',
+                  type=bool,
+                  category='general',
+                  settable=True,
+                  mandatory=False,
+                  internal=True,
+                  default=True),
         'valid_pos_after_reference':
             Param('If true, the motor moves back into the absolute limits ' \
                   'range after a reference run',
@@ -227,7 +234,8 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
                   mandatory=False,
                   default=False),
         'last_move_command':
-            Param('Last motor status',
+            Param('Was the last move command a reference, position or ' \
+                  'velocity move?',
                   type=oneof(REFERENCE, POSITION, VELOCITY),
                   category='general',
                   settable=True,
@@ -329,52 +337,66 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
 
         return getattr(self, pvparam)
 
+    def _get_status_parameters(self):
+        params = EpicsAnalogMoveable._get_status_parameters(self)
+        # Reread the status whenever the moving state of the motor changes
+        params.add('moving')
+        params.add('donemoving')
+        return params
+
     def doPreinit(self, mode):
         EpicsAnalogMoveable.doPreinit(self, mode)
 
         if mode == MASTER:
-            # As the absolute limits and offset are managed by Epics, may be
-            # the case, that these change while Nicos is not running, meaning
-            # that the user limits are no longer within the absolute limits. As
-            # a result, it is no longer possible for devices of this type to be
-            # created, due to exceptions thrown by the `_checkLimits` method in
-            # the `HasLimits` mixin. For this reason, we override the user
-            # limits during startup if they are outside the absolute limits.
+            userlimits = self._cache.get(self._name, "userlimits", default=None)
+            userlimits = self._adjust_userlimits_at_preinit(userlimits)
+            self._cache.put(self._name, "userlimits", userlimits)
 
-            absmin = self._get_pv('lowlimit')
-            absmax = self._get_pv('highlimit')
-            epicsoffset = self._get_pv('offset')
+    def _adjust_userlimits_at_preinit(self, userlimits=None):
+        """
+        Factored out part of doPreinit. Not intended to be used outside
+        EpicsMotor.doPreinit or unit tests!
 
-            default_userlimits = (absmin - epicsoffset, absmax - epicsoffset)
+        As the absolute limits and offset are managed by Epics, may be
+        the case, that these change while Nicos is not running, meaning
+        that the user limits are no longer within the absolute limits. As
+        a result, it is no longer possible for devices of this type to be
+        created, due to exceptions thrown by the `_checkLimits` method in
+        the `HasLimits` mixin. For this reason, we override the user
+        limits during startup if they are outside the absolute limits.
 
-            userlimits = self._cache.get(self._name, "userlimits",
-                                         default=(absmin - epicsoffset, absmax - epicsoffset))
+        This function has been factored out of EpicsMotor.doPreinit to make it
+        unit-testable.
+        """
 
-            if userlimits == (0., 0.):
-                userlimits = default_userlimits
+        absmin = self._get_pv('lowlimit')
+        absmax = self._get_pv('highlimit')
 
-            # in HasLimits we have _checkLimits(self, limits)
-            # umin < amin - abs(amin * 1e-12)
-            # and
-            # umax > amax + abs(amax * 1e-12)
-            # So perhaps this is a little too large a change
-            usermin, usermax = userlimits
-            usermin = max(absmin - epicsoffset + abs(absmin * 1e-10), usermin)
-            usermax = min(absmax - epicsoffset - abs(absmax * 1e-10), usermax)
+        if userlimits is None or userlimits == (0., 0.):
+            userlimits = (absmin, absmax)
 
-            if userlimits != (usermin, usermax):
-                # if the change is major (> 10 %), inform the user, otherwise
-                # just log it in debug. The denominator is the delta between
-                # the calculated "new" userlimits.
-                denom = usermax - usermin
-                if (abs((userlimits[0] - usermin) / denom) > 0.1 or
-                    abs((userlimits[1] - usermax) / denom) > 0.1):
-                    logfn = self.log.warning
-                else:
-                    logfn = self.log.debug
-                logfn('User limits are outside absolute limits %s - was: %s, now: %s',
-                                (absmin, absmax), userlimits, (usermin, usermax))
-                self._cache.put(self._name, "userlimits", (usermin, usermax))
+        # in HasLimits we have _checkLimits(self, limits)
+        # umin < amin - abs(amin * 1e-12)
+        # and
+        # umax > amax + abs(amax * 1e-12)
+        # So perhaps this is a little too large a change
+        usermin, usermax = userlimits
+        usermin = max(absmin + abs(absmin * 1e-10), usermin)
+        usermax = min(absmax - abs(absmax * 1e-10), usermax)
+
+        if userlimits != (usermin, usermax):
+            # if the change is major (> 10 %), inform the user, otherwise
+            # just log it in debug. The denominator is the delta between
+            # the calculated "new" userlimits.
+            denom = usermax - usermin
+            if (abs((userlimits[0] - usermin) / denom) > 0.1 or
+                abs((userlimits[1] - usermax) / denom) > 0.1):
+                logfn = self.log.warning
+            else:
+                logfn = self.log.debug
+            logfn('User limits are outside absolute limits %s - was: %s, now: %s',
+                            (absmin, absmax), userlimits, (usermin, usermax))
+        return (usermin, usermax)
 
     def doReadSpeed(self):
         return self._get_pv('speed')
@@ -474,6 +496,9 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
 
     def doStart(self, value):
 
+        # Disable logging during the startup procedure
+        self.suspend_errors = False
+
         # Needs to be checked because self.doReadTarget is called immediately
         # afterwards when doing a move-and-wait.
         self._put_pv_readback_checked('writepv', value,
@@ -484,14 +509,27 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
         start_time = time.time()
         while time.time() < start_time + self.startdelay:
             if self._get_pv('moving') == 1:
+                # Reenable logging
+                self.suspend_errors = True
                 return
             session.delay(self._base_loop_delay)
 
-        if not self.isAtTarget(target=value):
-            # If self is an attached device, the startup routine of the parent
-            # device should be interrupted as well in case starting self fails.
-            raise TimeoutError(f'received start command at {start_time}, did '
-                               f'not start in {self.startdelay} seconds')
+        # Motor did not reach the target and did not start a movement. Check if
+        # an error message is available, which can be used to provide more
+        # information. Otherwise, raise a timeout error. If self is an attached
+        # device, the startup routine of the parent device should be interrupted
+        # as well, therefore we raise (instead of just logging).
+        try:
+            if not self.isAtTarget(target=value):
+                (stat, msg) = self.status()
+                if stat != status.OK:
+                    raise RuntimeError(f'Starting a movement failed: {msg}')
+                raise TimeoutError(f'{self} received start command at '
+                                   f'{start_time:.3f}, did not start in '
+                                   f'{self.startdelay:.3f} seconds')
+        finally:
+            # Reenable logging
+            self.suspend_errors = True
 
     def doReadTarget(self):
         return self._get_pv('writepv')
@@ -509,15 +547,15 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
         raise UsageError('Precision is read directly from the .MRES field of '
                          'the motor record and therefore cannot be set')
 
-    def _log_status_error(self, stat, msg_txt):
+    def _log_status_error(self, stat, msg):
         """
         Logging the status retrieved from _get_status_message is factored out
         into its own method so it can be overloaded in subclasses.
         """
         if stat == status.WARN:
-            self.log.warning('%s', msg_txt)
+            self.log.warning('%s', msg)
         elif stat == status.ERROR:
-            self.log.error('%s', msg_txt)
+            self.log.error('%s', msg)
 
     def _get_status_message(self, force_log=False):
         """
@@ -543,19 +581,21 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
             msg_txt = self._default_errormsg
 
         # Avoid repeating the same error message over and over in the log.
-        (cached_stat, cached_msg_txt) = self.cached_status
+        (cached_stat, cached_msg_txt) = self.cached_status_and_msg
         if force_log or cached_stat != stat or cached_msg_txt != msg_txt:
-            self._log_status_error(stat, msg_txt)
+            if not self.suspend_errors:
+                self._log_status_error(stat, msg_txt)
 
-            # Cache the new motor status
-            self._setROParam('cached_status', (stat, msg_txt))
+                # Cache the new motor status and error message
+                self._setROParam('cached_status_and_msg', (stat, msg_txt))
+
         return stat, msg_txt
 
     def doStatus(self, maxage=0):
         # General error check
         stat, message = self._get_status_message()
         if stat in (status.ERROR, status.WARN):
-            return stat, message or 'Unknown problem'
+            return stat, message or self._default_errormsg
 
         if self._get_pv('donemoving') == 0 or self._get_pv('moving') != 0:
             if not message:
@@ -671,7 +711,8 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
 
             session.delay(self._base_loop_delay)
 
-        # Move the motor slightly back into the userlimits after a reference run
+        # Move the motor slightly back into the absolute limits after a
+        # reference run
         if self.valid_pos_after_reference:
             pos = self.read(0)
             if pos < self.absmin - self.offset:
@@ -714,24 +755,30 @@ class EpicsMotor(CanReference, HasOffset, CanDisable, EpicsAnalogMoveable, Motor
                         'reference_direction', 'precision')
 
     def _at_home(self):
-        """
-        Status bit 7 of the motor record informs whether the motor is currently
-        at its "home" position. In the EPICS motor record documentation, the bit
-        count starts with 1, so bit 7 corresponds to the 8th item in the list of
-        the MSTA status bits. See:
-        https://bcda.xray.aps.anl.gov/synApps/motor/motorRecord.html#Fields_status
-        """
-        return (self._get_pv('status') >> 7) & 1
+        # Status bit 7 of the motor record informs whether the motor is
+        # currently at its "home" position. In the EPICS motor record
+        # documentation, the bit count starts with 1, so bit 7 corresponds to the
+        # 8th item in the list of the MSTA status bits. See:
+        # https://bcda.xray.aps.anl.gov/synApps/motor/motorRecord.html#Fields_status
+        return (self._get_status_int() >> 7) & 1
 
-    def _has_been_homed(self):
+    def _get_status_int(self):
         """
-        Status bit 14 of the motor record informs whether the motor has been
-        homed at some point since the IOC started. In the EPICS motor record
-        documentation, the bit count starts with 1, so bit 14 corresponds to the
-        15th item in the list of the MSTA status bits. See:
-        https://bcda.xray.aps.anl.gov/synApps/motor/motorRecord.html#Fields_status
+        Reads the MSTA field of the motor and makes sure it is an integer.
+
+        This explicit check was introduced to guard against bugs in the EPICS
+        wrappers where this field was returned as a float. For example, this
+        behaviour has been observed in the caproto wrapper. Since this field is
+        later interpreted as a bitfield, it is important to make sure it is an
+        integer.
         """
-        return (self._get_pv('status') >> 14) & 1
+        val = self._get_pv('status')
+        int_val = int(val)
+        if val != int_val:
+            raise ValueError('Status PV %s did not return an integer: %s '
+                             '(type: %s)' % (self._get_pv_name('status'), val,
+                                             type(val)))
+        return int_val
 
     def _check_speed(self, speed):
         """Assert that the given speed is within limits. Raises a LimitError if

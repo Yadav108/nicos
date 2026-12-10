@@ -25,8 +25,8 @@
 import time
 
 from nicos import session
-from nicos.core import DataSinkHandler, NicosError, Override, Param, listof
-from nicos.core import status as ncstatus
+from nicos.core import DataSinkHandler, NicosError, Override, Param, listof, \
+    status as ncstatus
 from nicos.core.constants import FINAL, POINT
 from nicos.devices.datasinks import FileSink
 from nicos.utils import AutoDefaultODict
@@ -413,9 +413,8 @@ class ConfigObjDatafileSinkHandler(DataSinkHandler):
         ds = self.dataset
         self.log.debug('self.dataset: %s', type(self.dataset))
         self.log.debug('self.dataset: %s', self.dataset)
-        scaninfo = ds.info.split('-')[-1].strip()
         if self._data:
-            self._data['measurement']['scaninfo'] = scaninfo
+            self._data['measurement']['scaninfo'] = ds.info  # XXX: clarify w/ instrument scientists
         # self._data['measurement']['usercomment'] = metainfo.get(
         #     ('det', 'usercomment'), ['None'])[0]
         self.dataAllocation('measurement', 'usercomment',

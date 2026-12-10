@@ -7,7 +7,7 @@ sysconfig = dict(
     datasinks = [
         # 'tiffformat',
         'rawfile',
-        'caresssink'
+        'caresssink',
         # 'textsink',
     ],
 )
@@ -25,7 +25,7 @@ devices = dict(
             description = 'Configuration channel of the DECTRIS MYTHEN R 1K detector.',
             tangodevice = tango_base + 'box/dectris/config',
         ),
-        flip = True,
+        flip = False,
     ),
     ysd = device('nicos.devices.generic.ManualMove',
         description = 'Distance sample to detector',

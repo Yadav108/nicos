@@ -42,7 +42,6 @@ from nicos.core import CommunicationError, status
 from nicos.core.constants import LIVE
 
 from nicos_sinq.devices.epics.status import ADKafkaStatus
-
 from nicos_sinq.test.utils import create_hs00
 
 session_setup = 'area_detector'
@@ -64,7 +63,7 @@ class TestEpicsAreaDetector:
                 (monotonic() - start) < (preset + 1):
             sleep(0.01)
 
-    @pytest.fixture()
+    @pytest.fixture
     def reset_time(self, request):
         def fin():
             self.PVtime.put(0.01)
@@ -418,7 +417,7 @@ class TestEpicsAreaDetectorWithKafkaPlugin:
 
         request.addfinalizer(fin)
 
-    @pytest.fixture()
+    @pytest.fixture
     def reset_time(self, request):
         def fin():
             self.PVtime.put(0.01)

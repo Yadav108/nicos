@@ -33,6 +33,7 @@ from numpy import arcsin, degrees, pi, radians, sin, sqrt
 from nicos import session
 from nicos.commands import helparglist, parallel_safe, usercommand
 from nicos.commands.analyze import CommandLineFitResult
+from nicos.commands.output import printinfo
 from nicos.core import ConfigurationError, UsageError
 from nicos.devices.tas.spacegroups import can_reflect, get_spacegroup
 from nicos.utils import printTable
@@ -68,7 +69,7 @@ def NewSample(name, **parameters):
         It clears the list of existing samples!
 
     """
-    parameters['name'] = name
+    parameters['samplename'] = name
     session.experiment.sample.new(parameters)
 
 
@@ -86,7 +87,7 @@ def SetSample(number, name, **parameters):
 
     see also: `NewSample`, `SelectSample`, `ClearSamples`, `ListSamples`
     """
-    parameters['name'] = name
+    parameters['samplename'] = name
     session.experiment.sample.set(number, parameters)
 
 
@@ -132,18 +133,28 @@ def ListSamples():
     """
     rows = []
     all_cols = set()
-    index = {}
     for info in session.experiment.sample.samples.values():
         all_cols.update(info)
+    all_cols.discard('samplename')
+    all_cols.discard('sampledescription')
     all_cols.discard('name')
-    index = {key: i for (i, key) in enumerate(sorted(all_cols), start=2)}
-    index['name'] = 1
+    index = {key: i for (i, key) in enumerate(sorted(all_cols), start=3)}
+    index['samplename'] = 1
+    index['sampledescription'] = 2
     for number, info in session.experiment.sample.samples.items():
-        rows.append([str(number), info['name']] + [''] * len(all_cols))
+        star = '*' if session.experiment.sample.samplenumber == number else ' '
+        rows.append([f'{star:2}{number}', info.get('samplename', ''),
+                     info.get('sampledescription', '')] + [''] * len(all_cols))
+        if 'name' in info:
+            info = dict(info)
+            name = info.pop('name')
+            if 'samplename' not in info:
+                info['samplename'] = name
         for key in info:
             rows[-1][index[key]] = str(info[key])
-    printTable(['number', 'sample name'] + sorted(all_cols),
+    printTable(['number', 'sample name', 'sample description'] + sorted(all_cols),
                rows, session.log.info)
+    printinfo('* Currently used sample')
 
 
 @usercommand
@@ -234,7 +245,7 @@ def activation(formula=None, instrument=None,
         raise UsageError('Please specify an instrument or flux')
     if mass is None:
         try:
-            formula = session.experiment.sample.mass
+            mass = session.experiment.sample.mass
         except (ConfigurationError, AttributeError):
             pass
     if mass is None:

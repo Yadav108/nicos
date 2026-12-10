@@ -29,6 +29,7 @@ from nicos.core.errors import UsageError
 from nicos.core.params import Override, none_or, oneof, pvname
 from nicos.devices.epics.motor import EpicsMotor as CoreEpicsMotor
 from nicos.devices.epics.status import EPICS_TIMEOUT_MSG
+
 from nicos_sinq.devices.dynamic_userlimits import DynamicUserlimits
 
 
@@ -41,6 +42,9 @@ class SinqMotor(DynamicUserlimits, CoreEpicsMotor):
         'encoder_type': Param('Encoder type', default=None, settable=False,
                               type=none_or(oneof('absolute', 'incremental')),
                               userparam=True, volatile=True),
+        'reference_warning': Param("Warn if the motor hasn't been referenced",
+                                   type=bool, mandatory=False, settable=True,
+                                   userparam=True, default=False),
     }
 
     parameter_overrides = {
@@ -61,12 +65,16 @@ class SinqMotor(DynamicUserlimits, CoreEpicsMotor):
         'encoder_type': ':EncoderType',
         'reseterrorpv': ':Reset',
         'errormsgpv': ':ErrorMessage',
-        'fixifnothomed': ':FixIfNotHomed',
     }
 
     # Maximum allowed delay for enabling / disabling a motor before an error
     # message is reported.
     _max_delay_enabling_disabling = 20
+
+    # No default error message for this motor class (all error messages should
+    # be provided by the driver itself via the errormsgpv). This message needs
+    # to be a string, None cannot be used because the message is concatenated.
+    _default_errormsg = ''
 
     def _get_pv_parameters(self):
         pvs = CoreEpicsMotor._get_pv_parameters(self)
@@ -113,33 +121,53 @@ class SinqMotor(DynamicUserlimits, CoreEpicsMotor):
         # If the motor reports an error, report the error rather than the fact
         # that the motor is disabled.
         if not self.enabled:
-            if stat == status.ERROR:
+            if stat == status.ERROR and msg:
                 return (stat, 'Motor is disabled - ' + msg)
             return status.DISABLED, 'Motor is disabled'
 
-        # If there is no error, but the motor is not referenced, inform the user
-        # that the motor needs to be referenced and the reported position value
-        # cannot be trusted.
-        if self.encoder_type == 'incremental' and stat == status.OK and self._has_been_homed() == 0:
-            msg = 'Motor needs to be referenced.'
+        # If there is no error, but the motor is not referenced and the
+        # reference_warning parameter is set to True, inform the user that the
+        # motor needs to be referenced and the reported position value cannot be
+        # trusted.
+        if (self.reference_warning and self.encoder_type == 'incremental' and
+            stat == status.OK and self._has_been_homed() == 0):
+            return (stat, 'Motor needs to be referenced.')
+
+        # Since the error message is provided by a separate record (and not by
+        # the motor record itself), there can be a slight delay between the
+        # motor reporting an error and the error message being updated. In this
+        # case, we don't want to report an error without an error message, but
+        # rather wait until the error is available. In the meantime, we just
+        # report the last (cached) status.
+        if stat == status.ERROR and not msg:
+            stat = self.cached_status_and_msg[0]
 
         return (stat, msg)
 
-    # Overloaded from CoreEpicsMotor to add a hint if the motor is disabled
-    # and to skip the log completely if the motor is disconnected
-    def _log_status_error(self, stat, msg_txt):
+    def _log_status_error(self, stat, msg):
+        """
+        Overloaded from CoreEpicsMotor to add a hint if the motor is disabled,
+        to skip the log completely if the motor is disconnected and to avoid
+        logging if there is no error message (see comment in doStatus above the
+        "if not msg:" block).
+        """
         if not self.connected:
             return
+
+        # See comment in doStatus above the "if not msg:" block.
+        if not msg:
+            return
+
         if not self.enabled:
             if stat == status.WARN:
-                self.log.warning('Motor is disabled - %s', msg_txt)
+                self.log.warning('Motor is disabled - %s', msg)
             elif stat == status.ERROR:
-                self.log.error('Motor is disabled - %s', msg_txt)
+                self.log.error('Motor is disabled - %s', msg)
         else:
             if stat == status.WARN:
-                self.log.warning(msg_txt)
+                self.log.warning(msg)
             elif stat == status.ERROR:
-                self.log.error(msg_txt)
+                self.log.error(msg)
 
     def doReadEncoder_Type(self, maxage=0):
         encoder_type = self._get_pv('encoder_type', as_string=True)
@@ -240,3 +268,11 @@ class SinqMotor(DynamicUserlimits, CoreEpicsMotor):
         # No need to poll the userlimits - they are adjusted automatically
         # in DynamicUserlimits via a daemon callback mechanism
         self.pollParams('can_disable', 'encoder_type')
+
+    def _has_been_homed(self):
+        # Status bit 14 of the motor record informs whether the motor has been
+        # homed at some point since the IOC started. In the EPICS motor record
+        # documentation, the bit count starts with 1, so bit 14 corresponds to the
+        # 15th item in the list of the MSTA status bits. See:
+        # https://bcda.xray.aps.anl.gov/synApps/motor/motorRecord.html#Fields_status
+        return (self._get_status_int() >> 14) & 1

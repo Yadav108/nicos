@@ -152,6 +152,7 @@ class DerivedFakeEpicsMotor(FakeEpicsMotor):
     def doPreinit(self, mode):
         self._record_fields = dict(FakeEpicsMotor._record_fields)
         self._record_fields.update({'extra_field': 'XTR'})
+        self.doReset()
         return FakeEpicsMotor.doPreinit(self, mode)
 
 
@@ -174,6 +175,26 @@ class DefTest:
         m.reset()
         yield m
         m.reset()
+
+    def test_preinit(self, motor):
+        assert motor.usermin == -110
+        assert motor.usermax == 110
+
+        motor.offset = 200
+        assert motor.usermin == -310
+        assert motor.usermax == -90
+
+        # Simulates the cache
+        cached_userlimits = (motor.usermin, motor.usermax)
+
+        # Simulation of a NICOS restart where the userlimits are taken from the "cache"
+        (usermin, usermax) = motor._adjust_userlimits_at_preinit(cached_userlimits)
+
+        # In _adjust_userlimits_at_preinit, the values are ever so slightly
+        # to avoid initialization issues. Therefore, we need to test for
+        # approximate equality here.
+        assert abs(usermin - -310) < 1e-4
+        assert abs(usermax - -90) < 1e-4
 
     def test_optional_pvs(self, motor, motor_no_opt_pv):
         assert motor.errormsgpv
@@ -667,6 +688,26 @@ class DefTest:
         assert motor.unit == 'mm'
         assert motor.parameters['velocity_move'].unit == 'mm / s'
         assert jogmove.unit == 'mm / s'
+
+    def test_float_status(self, motor):
+        motor.values['status'] = float(int('0100000010000001', 2))
+        stat = motor.status()
+        assert stat[0] == status.OK
+        assert motor._at_home()
+
+        motor.values['status'] = float(int('0000000010000000', 2))
+        stat = motor.status()
+        assert stat[0] == status.OK
+        assert motor._at_home()
+
+        motor.values['status'] = float(int('0000000000000000', 2))
+        stat = motor.status()
+        assert stat[0] == status.OK
+        assert not motor._at_home()
+
+        motor.values['status'] = 1.5
+        with pytest.raises(ValueError):
+            motor._at_home()
 
 
 # This class runs the actual tests

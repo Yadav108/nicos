@@ -30,9 +30,9 @@ from pathlib import Path
 import pytest
 
 from nicos import config
+from nicos.commands.measure import SetEnvironment
 from nicos.commands.tas import qcscan
 from nicos.utils import updateFileCounter
-from nicos.commands.measure import SetEnvironment
 
 from test.nexus.utils import nxs_ds_as_str
 
@@ -60,7 +60,7 @@ class TestSinks:
 
         exp._setROParam('dataroot', dataroot)
         exp.new(1234, user='testuser', localcontact=exp.localcontact)
-        exp.sample.new({'name': 'mysample'})
+        exp.sample.new({'samplename': 'mysample'})
         assert Path(exp.datapath).is_absolute() == (
             Path(config.nicos_root) / 'testdata' / year / 'p1234' / 'data'
             ).is_absolute()
@@ -135,34 +135,19 @@ class TestSinks:
                 'entry/instrument/ca2/soller_angle',
                 'entry/instrument/ca2/transmitting_material',
                 'entry/instrument/ca2/type',
-                'entry/instrument/det1',
-                'entry/instrument/det1/acquisition_mode',
-                'entry/instrument/det1/diameter',
-                'entry/instrument/det1/layout',
-                'entry/instrument/det1/polar_angle',
-                'entry/instrument/det1/type',
-                'entry/det1_data',
-                'entry/det1_data/data',
-                'entry/det1_data/en',
-                'entry/det1_data/qh',
-                'entry/det1_data/qk',
-                'entry/det1_data/ql',
-                'entry/instrument/det2',
-                'entry/instrument/det2/acquisition_mode',
-                'entry/instrument/det2/diameter',
-                'entry/instrument/det2/layout',
-                'entry/instrument/det2/polar_angle',
-                'entry/instrument/det2/type',
-                'entry/det2_data',
-                'entry/det2_data/data',
-                'entry/instrument/det3',
-                'entry/instrument/det3/acquisition_mode',
-                'entry/instrument/det3/diameter',
-                'entry/instrument/det3/layout',
-                'entry/instrument/det3/polar_angle',
-                'entry/instrument/det3/type',
-                'entry/det3_data',
-                'entry/det3_data/data',
+                'entry/instrument/ctr',
+                'entry/instrument/ctr/acquisition_mode',
+                'entry/instrument/ctr/diameter',
+                'entry/instrument/ctr/distance',
+                'entry/instrument/ctr/layout',
+                'entry/instrument/ctr/polar_angle',
+                'entry/instrument/ctr/type',
+                'entry/ctr_data',
+                'entry/ctr_data/data',
+                'entry/ctr_data/en',
+                'entry/ctr_data/qh',
+                'entry/ctr_data/qk',
+                'entry/ctr_data/ql',
                 'entry/instrument/erbium_filter',
                 'entry/instrument/erbium_filter/chemical_formula',
                 'entry/instrument/erbium_filter/density',
@@ -244,8 +229,8 @@ class TestSinks:
             assert h5['entry/definition'].attrs['version'] == b'v2024.02'
             assert nxs_ds_as_str(h5['entry/sample/name']) == 'mysample'
             assert nxs_ds_as_str(h5['entry/local_contact/role']) == 'local_contact'
-            assert nxs_ds_as_str(h5['entry/local_contact/name']) != ''
-            assert nxs_ds_as_str(h5['entry/local_contact/email']) != ''
+            assert nxs_ds_as_str(h5['entry/local_contact/name'])
+            assert nxs_ds_as_str(h5['entry/local_contact/email'])
             # assert nxs_ds_as_str(h5['entry/local_contact/affiliation']) == ''
             assert nxs_ds_as_str(h5['entry/experiment_identifier']) == 'p1234'
             assert nxs_ds_as_str(h5['entry/program_name']) == 'NICOS'
@@ -258,3 +243,5 @@ class TestSinks:
             assert h5['entry/mon1/preset'][0] == 0
             assert h5['entry/mon1/integral'].len() == 3
             assert all(h5['entry/mon1/integral'][:] == [0, 0, 0])
+            assert h5['entry/instrument/ctr/polar_angle'][0] == pytest.approx(85.866, abs=1e-3)
+            assert h5['entry/instrument/ctr/distance'][0] == pytest.approx(762, abs=1e-3)

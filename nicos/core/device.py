@@ -601,7 +601,8 @@ class Device(metaclass=DeviceMeta):
                         elif prefercache:
                             self.log.warning(
                                 "value of '%s' from cache (%s) differs from "
-                                'configured value (%s), using cached',
+                                'configured value (%s), using cached, please '
+                                'update the setup file to make it persistent',
                                 param, valuestr, cfgvstr)
                         else:
                             self.log.warning(
@@ -997,7 +998,7 @@ class Device(metaclass=DeviceMeta):
         value = getattr(self, 'doRead' + name.title())()
         if not self._cache:
             self._params[name] = value
-        elif with_ttl and (maxage := getattr(self, 'maxage') is not None):
+        elif with_ttl and (maxage := getattr(self, 'maxage', None)) is not None:
             self._cache.put(self, name, value, currenttime(), maxage * with_ttl)
         else:
             self._cache.put(self, name, value)
@@ -1520,7 +1521,7 @@ class Moveable(Waitable):
         'target': Param('Last target position of a start() action',
                         unit='main', fmtstr='main', type=anytype,
                         default=None),
-        'fixed':  Param('None if the device is not fixed, else a string '
+        'fixed':  Param('Empty if the device is not fixed, else a string '
                         'describing why', settable=False, userparam=False,
                         type=str),
         'fixedby':  Param('Who fixed it?', settable=False, userparam=False,
@@ -1730,6 +1731,9 @@ class Moveable(Waitable):
             self._setROParam('target', None)
         self._setROParam('target', pos)
         self.doStart(pos)
+        if self._cache:
+            self._cache.put_raw(f'poller/{self.name}/started',
+                                str(currenttime()), flag=FLAG_NO_STORE)
 
     def move(self, pos):
         self.start(pos)
@@ -1792,7 +1796,7 @@ class Moveable(Waitable):
                              self.format(self.target, unit=True),
                              self.format(pos, unit=True))
 
-    def isAtTarget(self, pos=None, target=None):
+    def isAtTarget(self, pos=None, target=None, maxage=0):
         """Check if the device has arrived at the given target.
         If target is omitted it defaults to the device's currently set target.
         If pos is omitted the device checks against its current read value.
@@ -1819,7 +1823,7 @@ class Moveable(Waitable):
         if target is None:
             target = self.target
         if pos is None:
-            pos = self.read(0)
+            pos = self.read(maxage)
 
         if hasattr(self, 'doIsAtTarget'):
             return self.doIsAtTarget(pos, target)
@@ -2104,6 +2108,9 @@ class Measurable(Waitable):
         if preset:
             self.doSetPreset(**preset)
         self.doStart()
+        if self._cache:
+            self._cache.put_raw(f'poller/{self.name}/started',
+                                str(currenttime()), flag=FLAG_NO_STORE)
 
     def __call__(self, pos=None):
         """Allow dev(), but not dev(pos)."""

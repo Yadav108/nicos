@@ -26,7 +26,7 @@ name = 'test_spodi setup'
 includes = ['stdsystem']
 
 sysconfig = dict(
-    datasinks = ['spodisink', 'spodilivesink'],
+    datasinks = ['spodisink', 'spodilivesink', 'nxsink', ],
 )
 
 devices = dict(
@@ -72,11 +72,20 @@ devices = dict(
     spodilivesink = device('nicos_mlz.spodi.datasinks.LiveViewSink',
         correctionfile = 'nicos_mlz/spodi/data/detcorrection.dat',
     ),
+    nxsink = device('nicos.nexus.NexusSink',
+        templateclass='nicos_mlz.spodi.nexus.SpodiTemplateProvider',
+        device_mapping = {
+            'instrument': 'spodi',
+            'ysd': 'detsampledist',
+        },
+        settypes = {'point',},
+        filenametemplate = ['m1%(pointcounter)08d.nxs'],
+    ),
     detsampledist = device('nicos.devices.generic.ManualMove',
         description = 'Distance between sample and detector',
-        default = 1.117,
-        abslimits = (1.117, 1.117),
-        unit = 'm',
+        default = 1117,
+        abslimits = (1117, 1117),
+        unit = 'mm',
     ),
     omgm = device('nicos.devices.generic.VirtualMotor',
         fmtstr = '%.3f',

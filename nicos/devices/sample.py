@@ -27,7 +27,7 @@
 
 from nicos import session
 from nicos.core import InvalidValueError, Moveable, Override, Param, anytype, \
-    dictof, none_or, oneof, status
+    dictof, intrange, none_or, oneof, status
 from nicos.utils import safeName
 
 
@@ -46,17 +46,17 @@ class Sample(Moveable):
 
     parameters = {
         'sampledescription': Param(
-            'Extended sample description',
+            'Sample description',
             type=str, settable=True, category='sample'
         ),
         'samplename': Param(
             'Current sample name',
             type=str, settable=True, category='sample'
         ),
+        # The maximum number of the QSpinBox seems to be 2**31 - 1 ?!
         'samplenumber': Param(
-            'Current sample number: e.g. the position in a sample changer or '
-            'the index of the sample among all defined samples',
-            type=none_or(int), settable=True
+            'Current sample number',
+            type=none_or(intrange(0, 2**31 - 1)), settable=True,
         ),
         'samples': Param(
             'Information about all defined samples',
@@ -64,6 +64,10 @@ class Sample(Moveable):
             internal=True, preinit=True
         ),
     }
+    parameters['samplenumber'].ext_desc = """
+        The position in a sample changer or the index of the sample among all
+        defined samples
+    """
 
     parameter_overrides = {
         'unit': Override(mandatory=False, default=''),
@@ -105,7 +109,8 @@ class Sample(Moveable):
         # In this simple base class, we expect the user to use only NewSample,
         # so we remove stored sample information every time to avoid a buildup
         # of unused sample information.
-        self.samples = {0: parameters}
+        self.clear()
+        self.set(0, parameters)
         self.select(0)
 
     def set(self, number, parameters):
@@ -115,7 +120,11 @@ class Sample(Moveable):
         info = self.samples.copy()
         if number in info:
             self.log.warning('overwriting parameters for sample %s (%s)',
-                             number, info[number]['name'])
+                             number, info[number]['samplename'])
+        if 'sampledescription' not in parameters:
+            parameters['sampledescription'] = ''
+        if 'samplename' not in parameters:
+            parameters['samplename'] = f'Sample {number + 1}'
         info[number] = parameters
         self.samples = info
 
@@ -140,7 +149,7 @@ class Sample(Moveable):
         # look by name
         found = []
         for (number, parameters) in self.samples.items():
-            if parameters['name'] == number_or_name:
+            if parameters['samplename'] == number_or_name:
                 found.append(number)
 
         # more the one sample with same name found...
@@ -157,14 +166,15 @@ class Sample(Moveable):
     def _applyParams(self, number, parameters):
         """Apply sample parameters.  Override in subclasses.
 
-        All parameters beside the name should be treated as optional by
+        All parameters beside the 'samplename' should be treated as optional by
         subclasses, since they will not be provided for the empty sample
         created by NewExperiment.
         """
         self.sampledescription = parameters.get('sampledescription', '')
         self.samplenumber = number
-        self.samplename = parameters['name']
-        self._setROParam('target', parameters['name'])
+        self.samplename = parameters['samplename']
+        self._setROParam('target', self.samplename)
 
     def doUpdateSamples(self, info):
-        self.valuetype = oneof(*(info[n]['name'] for n in sorted(info)))
+        self.valuetype = oneof(*(info[n].get('samplename', '')
+                                 for n in sorted(info)))

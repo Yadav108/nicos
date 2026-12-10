@@ -21,7 +21,10 @@
 #
 # *****************************************************************************
 
+from math import atan, degrees
+
 from nicos import session
+from nicos.core.errors import ConfigurationError, NicosError
 from nicos.nexus.elements import ConstDataset, DetectorDataset, \
     DeviceDataset, NXAttribute, NXLink
 
@@ -32,7 +35,23 @@ from nicos_mlz.nexus.templates import TasTemplateProvider
 
 class PumaTemplateProvider(TasTemplateProvider):
 
-    detectors = ['det1', 'det2', 'det3']
+    detectors = []
+
+    def init(self, **kwargs):
+        TasTemplateProvider.init(self, **kwargs)
+        self.lad = kwargs.get('lad', 'lad')
+        try:
+            self.detectors = [
+                c.name for c in session.getDevice(self.detector).valueInfo()
+                if c.type == 'counter']
+            if not self.detectors:
+                raise ConfigurationError('No counters in detector device')
+        except AttributeError as e:
+            session.log.error('%s, there will be no detector data in file', e)
+        except ConfigurationError as e:
+            session.log.error('%s, there will be no detector data in file', e)
+        except NicosError as e:
+            session.log.error('%s, there will be no detector data in file', e)
 
     def updateData(self):
         for det in self.detectors:
@@ -47,9 +66,10 @@ class PumaTemplateProvider(TasTemplateProvider):
                     'ql': NXLink(f'/{self.entry}/{self.sample}/ql'),
                 }
             })
-        self._entry.update({
-            'default': NXAttribute(f'{self.detectors[0]}_data', 'string'),
-        })
+        if self.detectors:
+            self._entry.update({
+                'default': NXAttribute(f'{self.detectors[0]}_data', 'string'),
+            })
 
     def updateInstrument(self):
         TasTemplateProvider.updateInstrument(self)
@@ -70,17 +90,44 @@ class PumaTemplateProvider(TasTemplateProvider):
         })
 
     def updateDetector(self):
+        inch = 25.4
+        lad = 762
         TasTemplateProvider.updateDetector(self)
         self._inst.pop(f'{self.detector}:NXdetector', None)
-        for det in self.detectors:
+        try:
+            lad = session.getDevice(self.lad).read(0)
+        except AttributeError as e:
+            session.log.error('%s, use default lad value', e)
+        except ConfigurationError as e:
+            session.log.error('%s, use default lad value', e)
+        except NicosError as e:
+            session.log.error('%s, use default lad value', e)
+
+        for i, det in enumerate(self.detectors, 1):
+            if i > 3:
+                d = lambda x: x + inch
+                ofs = degrees(atan(inch / 2 / (lad + inch)))
+                if i == 4:
+                    a = lambda x, offset=ofs: x + offset
+                else:
+                    a = lambda x, offset=ofs: x - offset
+            else:
+                d = lambda x: x
+                ofs = degrees(atan(inch / lad))
+                if i == 1:
+                    a = lambda x, offset=ofs: x + offset
+                elif i == 3:
+                    a = lambda x, offset=ofs: x - offset
+                else:
+                    a = lambda x: x
             self._inst[f'{det}:NXdetector'] = {
                 'acquisition_mode': ConstDataset('pulse counting', 'string'),
                 'data': DetectorDataset(det, dtype='int', units=counts,
                                         signal=signal),
-                'diameter': ConstDataset(25.4, 'float', units=mm),
-                'distance': DeviceDataset('lad'),
+                'diameter': ConstDataset(inch, 'float', units=mm),
+                'distance': DeviceDataset('lad', mapping=d),
                 'layout': ConstDataset('point', 'string'),
-                'polar_angle': ScanDeviceDataset(self.att),
+                'polar_angle': ScanDeviceDataset(self.att, mapping=a),
                 'signal': NXAttribute('data', 'string'),
                 'type': ConstDataset('He3 Gas cylinder', 'string'),
             }

@@ -37,15 +37,19 @@ class HasSampleId(DeviceMixinBase):
         'sampleid': Param('Sample ID from the sample tracker',
                           type=none_or(int), settable=True,
                           category='sample'),
+        'formula': Param('Chemical formula',
+                         type=str, settable=True, category='sample'),
     }
 
     def clear(self):
-        """Clear sample tracker information."""
+        """Clear sample tracker information and formula."""
         self.sampleid = None
+        self.formula = ''
 
     def _applyParams(self, number, parameters):
         """Apply sample tracker id."""
         self.sampleid = parameters.get('id')
+        self.formula = parameters.get('formula', '')
 
 
 class Sample(HasSampleId, NicosSample):

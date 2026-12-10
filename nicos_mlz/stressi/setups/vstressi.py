@@ -5,6 +5,7 @@ group = 'basic'
 includes = [
     'vstandard',
     'sampletable',
+    'sampletable_alias',
 ]
 
 sysconfig = dict(
@@ -14,13 +15,47 @@ sysconfig = dict(
 tango_base = 'tango://motorbox06.stressi.frm2.tum.de:10000/box/'
 
 devices = dict(
-    Sample = device('nicos_virt_mlz.stressi.devices.sample.Sample',
+    Sample = device('nicos_virt_mlz.stressi.devices.Sample',
         description = 'Simulation sample',
         samples = {
-            1: {'name': 'Absorption experiment FoPra', 'sampletype': 1},
-            2: {'name': 'Strain experiment FoPra E-Mod 211', 'sampletype': 2},
-            3: {'name': 'Strain experiment FoPra E-Mod 200', 'sampletype': 3},
-            4: {'name': 'Fully flexible sample', 'sampletype': 4},
+            1: {
+                'samplename': 'Sample 1',
+                'sampledescription': 'Absorption experiment FoPra',
+                'sampletype': 1,
+                'lattice': [2.886, 2.886, 2.886],
+                'angles': [90] * 3,
+                'spacegroup': 'Im-3m',
+                'density': 7.87,
+                'formula': 'Fe',
+                'mass': 1275,
+                },
+            2: {
+                'samplename': 'Sample 2',
+                'sampledescription': 'Strain experiment FoPra E-Mod 211',
+                'sampletype': 2,
+                'lattice': [2.886, 2.886, 2.886],
+                'angles': [90] * 3,
+                'spacegroup': 'Im-3m',
+                'density': 7.87,
+                'formula': 'Fe',
+                'mass': 15.6,
+                },
+            3: {
+                'samplename': 'Sample 3',
+                'sampledescription': 'Strain experiment FoPra E-Mod 200',
+                'sampletype': 3,
+                'lattice': [2.886, 2.886, 2.886],
+                'angles': [90] * 3,
+                'spacegroup': 'Im-3m',
+                'density': 7.87,
+                'formula': 'Fe',
+                'mass': 15.6,
+                },
+            # 4: {
+            #     'samplename': 'Sample 4',
+            #     'sampledescription': 'Fully flexible sample',
+            #     'sampletype': 4,
+            #     },
         },
     ),
     chis_m = device('nicos.devices.entangle.Motor',
@@ -33,7 +68,7 @@ devices = dict(
         fmtstr = '%.2f',
         visibility = (),
     ),
-    chis = device('nicos.devices.generic.Axis',
+    chis_v = device('nicos.devices.generic.Axis',
         description = 'Eulerian Huber CHIS',
         motor = 'chis_m',
         coder = 'chis_c',
@@ -50,13 +85,18 @@ devices = dict(
         fmtstr = '%.2f',
         visibility = (),
     ),
-    phis = device('nicos.devices.generic.Axis',
+    phis_v = device('nicos.devices.generic.Axis',
         description = 'Eulerian Huber PHIS',
         motor = 'phis_m',
         coder = 'phis_c',
         precision = 0.01,
     ),
 )
+
+alias_config = {
+    'phis': {'phis_v': 100,},
+    'chis': {'chis_v': 100,},
+}
 
 startupcode = """
 SelectSample(1)

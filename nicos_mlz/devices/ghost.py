@@ -25,6 +25,7 @@
 using the new GhOST proposal database.
 """
 
+import copy
 from datetime import date, datetime, time, timedelta
 
 import ghostapi.errors
@@ -69,10 +70,10 @@ class GhostWrapper(ghostapi.rest.GhostRestAPI):
         except ghostapi.errors.GhostApiException:
             # no access means: we are not local contact
             pass
-        session.log.debug('user is local contact? %s', self.is_local_contact)
+        self.log.debug('user is local contact? %s', self.isLocalContact())
         # we are a normal user => if configured, check that a proposal
         # is scheduled for us today
-        if not self.is_local_contact and strict:
+        if not self.isLocalContact() and strict:
             self.strictUserCheck(email)
         # get user's real name for display in daemon
         userdata = self.getUserData(email)
@@ -114,13 +115,13 @@ class GhostWrapper(ghostapi.rest.GhostRestAPI):
 
     def canStartProposal(self, proposal):
         """Check if current user may start this proposal."""
-        if self.is_local_contact:
+        if self.isLocalContact():
             return True
         try:
             return any(ses['proposal_number'] == proposal
                        for ses in self.getTodaysSessions())
         except Exception:
-            session.log.warning('error querying proposals', exc=1)
+            self.log.warning('error querying proposals', exc=1)
             return False
 
     def queryProposals(self, proposal=None):
@@ -137,31 +138,31 @@ class GhostWrapper(ghostapi.rest.GhostRestAPI):
         try:
             sessions = self.getTodaysSessions()
         except Exception:
-            if not self.is_local_contact:
-                session.log.warning("error querying today's sessions from GhOST",
-                                exc=1)
+            if not self.isLocalContact():
+                self.log.warning(
+                    "error querying today's sessions from GhOST", exc=1)
                 return []
         if proposal is not None:
             sessions = [ses for ses in sessions
                         if ses['proposal_number'] == proposal]
-        if not sessions and proposal and self.is_local_contact:
-            session.log.debug('querying all exps for proposal %r', proposal)
+        if not sessions and proposal and self.isLocalcontact():
+            self.log.debug('querying all exps for proposal %r', proposal)
             try:
                 sessions = self.getExperimentsForProposal(proposal)
             except Exception:
-                session.log.warning('error querying sessions for proposal '
-                                    'from GhOST', exc=1)
+                self.log.warning(
+                    'error querying sessions for proposal from GhOST', exc=1)
                 return []
         for ses in sessions:
-            session.log.debug('candidate session: %r', ses)
+            self.log.debug('candidate session: %r', ses)
             if ses['number'] is None:
                 # experiment is not scheduled/permitted
                 continue
             try:
                 res = self.queryExperiment(ses['number'])
             except Exception:
-                session.log.warning('error querying session %s', ses['number'],
-                                    exc=1)
+                self.log.warning(
+                    'error querying session %s', ses['number'], exc=1)
             else:
                 result.append(res)
 
@@ -173,32 +174,44 @@ class GhostWrapper(ghostapi.rest.GhostRestAPI):
         """
         sessinfo = self.getExperiment(sessid, details=True)
         samples = self.getSessionSamples(sessid)
-        session.log.debug('session data: %r', sessinfo)
-        session.log.debug('sample data: %r', samples)
+        self.log.debug('session data: %r', sessinfo)
+        self.log.debug('sample data: %r', samples)
 
-        info = {}
-        info['proposal'] = sessinfo['proposal']
-        info['session'] = sessinfo['number']
-        info['title'] = sessinfo['title']
-        info['cycle'] = sessinfo['reactorcycle']
-        info['instrument'] = sessinfo['instrument']
-        info['startdate'] = datetime.strptime(sessinfo['start'], DTFORMAT)
-        info['enddate'] = datetime.strptime(sessinfo['end'], DTFORMAT)
-        if samples['basesamples']:
-            info['default_sample'] = samples['basesamples'][0]['substance']
-        info['users'] = []
+        info = {
+            'proposal': sessinfo['proposal'],
+            'session': sessinfo['number'],
+            'title': sessinfo['title'],
+            'cycle': sessinfo['reactorcycle'],
+            'instrument': sessinfo['instrument'],
+            'startdate': datetime.strptime(sessinfo['start'], DTFORMAT),
+            'enddate': datetime.strptime(sessinfo['end'], DTFORMAT),
+            'mainproposer': sessinfo['userdetails']['mainproposer'],
+            'samples': [],
+            'localcontacts': [{
+                'name': sessinfo['localcontact'],
+                'email': sessinfo['localcontact_email'],
+            }],
+            'users': [],
+            'substances': samples['basesamples'],
+            'default_sample': '',
+        }
+        for s in samples['registeredsamples']:
+            for b in info['substances']:
+                # At the moment the chemical formula is the only
+                # parameter to combine information from Ghost and
+                # SampleTracker systems
+                if s['formula'] == b['formula']:
+                    s1 = copy.copy(b)
+                    s1.update(s)
+                    info['samples'].append(s1)
+        if info['samples']:
+            info['default_sample'] = info['samples'][0]['name']
         for user in sessinfo['userdetails']['sessionteam']:
             info['users'].append({
                 'name': user['name'],
                 'email': user['email'],
                 'affiliation': user['affiliation'],
             })
-        info['localcontacts'] = [{
-            'name': sessinfo['localcontact'],
-            'email': sessinfo['localcontact_email'],
-        }]
-        info['mainproposer'] = sessinfo['userdetails']['mainproposer']
-        info['samples'] = samples['registeredsamples']
         info['data_emails'] = [user['email'] for user in info['users']]
         info['notif_emails'] = [user['email'] for user in info['users']] + \
             [c['email'] for c in info['localcontacts']]

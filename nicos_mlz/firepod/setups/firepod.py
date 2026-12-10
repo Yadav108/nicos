@@ -3,13 +3,10 @@ description = 'Full operation setup'
 group = 'basic'
 
 includes = [
-    'secoptic',
+    'slits',
     'sampletable',
     'rc',
     'detector',
-    'beamstop',
+    'distances',
+    'optic',
 ]
-
-startupcode = """
-move(rc, 'on', fshutter, 'open', filter, 'in', collchanger, 'in', slit, (20, 30))
-"""

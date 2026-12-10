@@ -48,12 +48,14 @@ from stat import S_IRGRP, S_IROTH, S_IRUSR, S_IRWXU, S_IWUSR, S_IXGRP, \
     S_IXOTH, S_IXUSR
 from time import localtime, mktime, sleep, strftime, strptime, \
     time as currenttime
+from typing import TypedDict
 
 import numpy
 
 # do **not** import nicos.session here
 # session dependent nicos utilities should be implemented in nicos.core.utils
-from nicos import config, get_custom_version, nicos_version
+from nicos import config, get_custom_version, nicos_version, \
+    np_legacy_print_option
 
 try:
     import grp
@@ -240,6 +242,22 @@ class Secret(tuple):
     """Helper class for reading setups, to distinguish secret() from
     lists/tuples.
     """
+
+class Mapping(TypedDict):
+    constants: dict
+    devs: dict
+
+# To have this more pretty, we need sth. like pydantic, but at the moment
+# the `Mapping` type needs to behave like a normal dict because of the setup files.
+def assertMapping(mapping, valid=None):
+    if valid is None:
+        valid = {'constants', 'devs'}
+    if invalid := set(mapping).difference(set(valid)):
+        from nicos.core.errors import ConfigurationError
+        invalid = ', '.join(f'{name!r}' for name in invalid)
+        raise ConfigurationError(
+            f"Invalid keys for mapping: {invalid}. Valid keys are 'constants' and 'devs'"
+        )
 
 
 def _s(n):
@@ -487,7 +505,13 @@ def bitDescription(bits, *descriptions):
 
 def createThread(name, target, args=(), kwargs=None, daemon=True, start=True):
     """Create, start and return a Python thread."""
-    thread = threading.Thread(target=target, name=name, args=args, kwargs=kwargs)
+    def inner(*args, **kwds):
+        # Since Numpy 2.2, printoptions are thread-local so we need to set them
+        # in every thread to the default set in nicos/__init__.py.
+        numpy.set_printoptions(legacy=np_legacy_print_option)
+        return target(*args, **kwds)
+
+    thread = threading.Thread(target=inner, name=name, args=args, kwargs=kwargs)
     thread.daemon = daemon
     if start:
         thread.start()

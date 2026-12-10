@@ -30,6 +30,7 @@ This replaces the following files:
 """
 
 import math
+from time import time as currenttime
 
 from nicos import session
 from nicos.core import POLLER, SIMULATION, Attach, HasPrecision, Moveable, \
@@ -183,7 +184,7 @@ class DAQChannel(DAQChannelEpicsDevice, CounterChannelMixin, PassiveChannel):
                                message, **kwargs):
         if not value:
             self._setROParam('preparing', False)
-        self._setROParam('status', self.doStatus())
+        self._cache.put(self._name, 'status', self.doStatus(), currenttime())
 
     def doStatus(self, maxage=0):
         try:
@@ -267,7 +268,7 @@ class DAQTime(DAQEpicsDevice, TimerChannelMixin, HasPrecision, PassiveChannel):
                                message, **kwargs):
         if not value:
             self._setROParam('preparing', False)
-        self._setROParam('status', self.doStatus())
+        self._cache.put(self._name, 'status', self.doStatus(), currenttime())
 
     def doStatus(self, maxage=0):
         try:
@@ -432,6 +433,8 @@ class DAQPreset(DAQEpicsDevice, ActiveChannel):
 
     _channel_callback = None
 
+    _last_preset_type = None
+
     def doPreinit(self, mode):
         DAQEpicsDevice.doPreinit(self, mode)
 
@@ -498,7 +501,7 @@ class DAQPreset(DAQEpicsDevice, ActiveChannel):
 
     def value_change_callback(self, name, param, value, units, severity,
                               message, **kwargs):
-        self._setROParam('value', self.doRead())
+        self._cache.put(self._name, 'value', self.doRead(), currenttime())
 
     def doReadMonitor_Channel(self):
         channel = self._get_pv('monitorchannelrbvpv')
@@ -522,13 +525,15 @@ class DAQPreset(DAQEpicsDevice, ActiveChannel):
     def _update_value_callback(self, channel):
         if session.sessiontype != POLLER:
 
+            if channel == self._last_preset_type:
+                return # Already have the correct subscription
+
             if self._channel_callback:
                 self._epics_wrapper.close_subscription(self._channel_callback)
                 self._channel_callback = None
 
-            pvname = channel._get_pv_name('readpv')
-            self._channel_callback = channel._subscribe(
-                    self.value_change_callback, pvname, 'readpv')
+            self._channel_callback = channel._subscribe_params(['readpv'], self.value_change_callback)
+            self._last_preset_type = channel
 
     def doStart(self):
         if self.used_preset or not (self.hardware_time or self.hardware_count):
@@ -594,7 +599,7 @@ class DAQPreset(DAQEpicsDevice, ActiveChannel):
 
     def status_change_callback(self, name, param, value, units, severity,
                                message, **kwargs):
-        self._setROParam('status', self.doStatus())
+        self._cache.put(self._name, 'status', self.doStatus(), currenttime())
 
     def doStatus(self, maxage=0):
         try:
@@ -792,7 +797,7 @@ class DAQMinThresholdChannel(CanDisable, DAQEpicsDevice, MappedMoveable):
                 return severity, msg
 
             if self.isEnabled():
-                if self.target != self.read():
+                if not self.isAtTarget(maxage=maxage):
                     return status.BUSY, ''
                 return status.OK, ''
             return status.DISABLED, ''
@@ -903,8 +908,8 @@ class DAQMinThreshold(DAQEpicsDevice, HasLimits, Moveable):
                 return severity, msg
 
             if self._attached_min_rate_channel.isEnabled():
-                channel_status, _ = self._attached_min_rate_channel.status()
-                if channel_status == status.BUSY or self.target != self.read():
+                channel_status, _ = self._attached_min_rate_channel.status(maxage)
+                if channel_status == status.BUSY or not self.isAtTarget(maxage=maxage):
                     return status.BUSY, ''
                 return status.OK, ''
             else:
@@ -973,7 +978,7 @@ class DAQGate(DAQChannelEpicsDevice, Moveable):
             if severity != status.OK:
                 return severity, msg
 
-            if self.read() != self.target:
+            if not self.isAtTarget(maxage=maxage):
                 return status.BUSY, ''
             return status.OK, ''
         except TimeoutError:

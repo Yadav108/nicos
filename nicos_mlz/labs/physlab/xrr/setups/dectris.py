@@ -7,7 +7,7 @@ sysconfig = dict(
     datasinks = [
         # 'tiffformat',
         'rawfile',
-        'caresssink'
+        'caresssink',
         # 'textsink',
     ],
 )

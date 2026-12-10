@@ -41,10 +41,10 @@ from nicos.core import ConfigurationError, Param, listof
 from nicos.devices.cacheclient import CacheClient
 from nicos.guisupport.qt import QAction, QActionGroup, QApplication, QBrush, \
     QByteArray, QCheckBox, QColor, QComboBox, QCompleter, QCursor, QDateTime, \
-    QDialog, QFont, QFrame, QHBoxLayout, QLineEdit, QListWidgetItem, \
+    QDialog, QEvent, QFont, QFrame, QHBoxLayout, QLineEdit, QListWidgetItem, \
     QMainWindow, QMenu, QMessageBox, QObject, QSettings, QSizePolicy, \
     QStatusBar, QStringListModel, QStyledItemDelegate, Qt, QTimer, QToolBar, \
-    QWidgetAction, pyqtSignal, pyqtSlot
+    QToolButton, QWidgetAction, pyqtSignal, pyqtSlot
 from nicos.guisupport.timeseries import TimeSeries
 from nicos.guisupport.trees import BaseDeviceParamTree
 from nicos.guisupport.utils import scaledFont
@@ -100,6 +100,22 @@ class CommaSeparatedCompleter(QCompleter):
         return [to_be_completed]
 
 
+class MultiCheckableMenu(QMenu):
+    """Menu that stays open if a checkable action is clicked."""
+
+    def __init__(self, parent=None):
+        QMenu.__init__(self, parent=parent)
+        self.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.MouseButtonRelease:
+            if (active := self.activeAction()) is not None and active.isCheckable():
+                active.trigger()
+                event.accept()
+                return True
+        return QMenu.eventFilter(self, obj, event)
+
+
 def float_with_default(s, d):
     try:
         return float(s)
@@ -124,6 +140,7 @@ def get_time_and_interval(intv):
 
 class View(QObject):
     timeSeriesUpdate = pyqtSignal(object)
+    minilogUpdate = pyqtSignal()
 
     def __init__(self, widget, name, keys, exprs, descs, interval, fromtime,
                  totime, yfrom, yto, window, meta, dlginfo, query_func):
@@ -140,19 +157,17 @@ class View(QObject):
         self._key_exprs = {}
         self.uniq_keys = set()
         self.series = OrderedDict()
+        self.minilog = []
         self.timer = None
 
         # + 60 seconds: get all values, also those added while querying
         hist_totime = self.totime or currenttime() + 60
         hist_cache = {}
 
-        if fromtime is not None:
-            iterator = enumerateWithProgress(zip(keys, exprs, descs),
-                                             'Querying history...',
-                                             force_display=True,
-                                             total=len(keys))
-        else:
-            iterator = enumerate(zip(keys, exprs, descs))
+        iterator = enumerateWithProgress(zip(keys, exprs, descs),
+                                         'Querying history...',
+                                         force_display=True,
+                                         total=len(keys))
 
         for _, (key, expr, desc) in iterator:
             real_exprs = [expr]
@@ -160,33 +175,31 @@ class View(QObject):
             history = None
             self.uniq_keys.add(key)
 
-            if fromtime is not None:
-                if key not in hist_cache:
-                    history = query_func(key, self.fromtime, hist_totime,
-                                         interval)
-                    if not history:
-                        from nicos.clients.gui.main import log
-                        if log is None:
-                            from __main__ import \
-                                log  # pylint: disable=no-name-in-module
-                        log.error('Error getting history for %s.', key)
-                        QMessageBox.warning(widget, 'Error',
-                                            'Could not get history for %s, '
-                                            'there are no values to show.\n'
-                                            'Is it spelled correctly?' % key)
-                        history = []
-                    hist_cache[key] = history
-                else:
-                    history = hist_cache[key]
-                # if the value is a list/tuple and we don't have an index
-                # specified, add a plot for each item
-                if history:
-                    first_value = history[0][1]
-                    if not expr and isinstance(first_value, (list, tuple)):
-                        _, real_exprs, _ = parseKeyExpression(
-                            ', '.join('x[%d]' % i for i in range(len(first_value))),
-                            multiple=True)
-                        added_index = True
+            if key not in hist_cache:
+                history = query_func(key, self.fromtime, hist_totime, interval)
+                if not history:
+                    from nicos.clients.gui.main import log
+                    if log is None:
+                        from __main__ import log  # pylint: disable=no-name-in-module
+                    log.error('Error getting history for %s.', key)
+                    QMessageBox.warning(widget, 'Error',
+                                        'Could not get history for %s, '
+                                        'there are no values to show.\n'
+                                        'Is it spelled correctly?' % key)
+                    history = []
+                hist_cache[key] = history
+            else:
+                history = hist_cache[key]
+            # if the value is a list/tuple and we don't have an index
+            # specified, add a plot for each item
+            if history:
+                first_value = history[0][1]
+                if not expr and isinstance(first_value, (list, tuple)):
+                    _, real_exprs, _ = parseKeyExpression(
+                        ', '.join('x[%d]' % i for i in range(len(first_value))),
+                        multiple=True)
+                    added_index = True
+
             for (i, expr) in enumerate(real_exprs):
                 name = f'{desc}[{i}]' if added_index else desc
                 series = TimeSeries(name, interval, expr, window,
@@ -199,6 +212,9 @@ class View(QObject):
                     series.initEmpty()
             self._key_exprs.setdefault(key, []).extend(real_exprs)
 
+        minilog = query_func('exp/minilog', self.fromtime, hist_totime, None)
+        self.minilog = minilog if isinstance(minilog, list) else []
+
         self.listitem = None
         self.plot = None
         if self.totime is None:
@@ -209,6 +225,7 @@ class View(QObject):
             self.timer.start()
 
         self.timeSeriesUpdate.connect(self.on_timeSeriesUpdate)
+        self.minilogUpdate.connect(self.on_minilogUpdate)
 
     def cleanup(self):
         self.plot.cleanup()
@@ -217,6 +234,7 @@ class View(QObject):
             self.timer.stop()
         for series in self.series.values():
             series.signal_obj = None
+        self.minilogUpdate.disconnect()
 
     def on_timer_timeout(self):
         for series in self.series.values():
@@ -226,8 +244,16 @@ class View(QObject):
         if self.plot:
             self.plot.pointsAdded(series)
 
+    def on_minilogUpdate(self):
+        if self.plot:
+            self.plot.eventAdded()
+
     def newValue(self, vtime, key, op, value):
         if op != '=':
+            return
+        if key == "exp/minilog":
+            self.minilog.append((vtime, value))
+            self.minilogUpdate.emit()
             return
         for expr in self._key_exprs[key]:
             series = self.series[key, expr]
@@ -242,7 +268,7 @@ class NewViewDialog(DlgUtils, QDialog):
         loadUi(self, 'panels/history_new.ui')
         self.client = client
 
-        self.fromdate.setDateTime(QDateTime.currentDateTime())
+        self.fromdate.setDateTime(QDateTime.currentDateTime().addDays(-1))
         self.todate.setDateTime(QDateTime.currentDateTime())
 
         self.customY.toggled.connect(self.toggleCustomY)
@@ -250,7 +276,6 @@ class NewViewDialog(DlgUtils, QDialog):
 
         self.simpleTime.toggled.connect(self.toggleSimpleExt)
         self.extTime.toggled.connect(self.toggleSimpleExt)
-        self.frombox.toggled.connect(self.toggleSimpleExt)
         self.tobox.toggled.connect(self.toggleSimpleExt)
         self.toggleSimpleExt(True)
 
@@ -279,7 +304,6 @@ class NewViewDialog(DlgUtils, QDialog):
             self.simpleTimeSpec.setText(info['simpleTimeSpec'])
             self.slidingWindow.setChecked(info['slidingWindow'])
             self.extTime.setChecked(not info['simpleTime'])
-            self.frombox.setChecked(info['frombox'])
             self.tobox.setChecked(info['tobox'])
             self.fromdate.setDateTime(QDateTime
                                       .fromSecsSinceEpoch(info['fromdate']))
@@ -434,8 +458,7 @@ class NewViewDialog(DlgUtils, QDialog):
         on = self.simpleTime.isChecked()
         self.simpleTimeSpec.setEnabled(on)
         self.slidingWindow.setEnabled(on)
-        self.frombox.setEnabled(not on)
-        self.fromdate.setEnabled(not on and self.frombox.isChecked())
+        self.fromdate.setEnabled(not on)
         self.tobox.setEnabled(not on)
         self.todate.setEnabled(not on and self.tobox.isChecked())
 
@@ -474,7 +497,6 @@ class NewViewDialog(DlgUtils, QDialog):
             simpleTime = self.simpleTime.isChecked(),
             simpleTimeSpec = self.simpleTimeSpec.text(),
             slidingWindow = self.slidingWindow.isChecked(),
-            frombox = self.frombox.isChecked(),
             tobox = self.tobox.isChecked(),
             fromdate = self.fromdate.dateTime().toSecsSinceEpoch(),
             todate = self.todate.dateTime().toSecsSinceEpoch(),
@@ -557,6 +579,11 @@ class BaseHistoryWindow:
         self.actionFitSigmoid.triggered.connect(self.on__actionFitSigmoid_triggered)
         self.actionFitLinear.triggered.connect(self.on__actionFitLinear_triggered)
         self.actionFitExponential.triggered.connect(self.on__actionFitExponential_triggered)
+        self.actionShowMinilog.triggered.connect(self.on__actionShowMinilog_triggered)
+        self.actionShowExperimentEvents.triggered.connect(self.on__actionShowExperimentEvents_triggered)
+        self.actionShowRemark.triggered.connect(self.on__actionShowRemark_triggered)
+        self.actionShowScriptEvents.triggered.connect(self.on__actionShowScriptEvents_triggered)
+        self.actionShowScanEvents.triggered.connect(self.on__actionShowScanEvents_triggered)
 
     def getMenus(self):
         menu = QMenu('&History viewer', self)
@@ -605,8 +632,15 @@ class BaseHistoryWindow:
         menu.addAction(self.actionFitArby)
         menu.addSeparator()
         menu.addAction(self.actionClose)
+        minilogmenu = QMenu('&Experiment Events', self)
+        minilogmenu.addAction(self.actionShowMinilog)
+        minilogmenu.addSeparator()
+        minilogmenu.addAction(self.actionShowExperimentEvents)
+        minilogmenu.addAction(self.actionShowRemark)
+        minilogmenu.addAction(self.actionShowScriptEvents)
+        minilogmenu.addAction(self.actionShowScanEvents)
         self._refresh_presets()
-        return [menu, self.presetmenu]
+        return [menu, self.presetmenu, minilogmenu]
 
     def getToolbars(self):
         if not self.bar:
@@ -665,6 +699,24 @@ class BaseHistoryWindow:
             bar.addAction(wa)
             bar.addSeparator()
             bar.addAction(self.actionFitArby)
+
+            self.minilogButton = QToolButton(bar)
+            self.minilogButton.setDefaultAction(self.actionShowMinilog)
+            self.minilogButton.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+            self.minilogButtonMenu = MultiCheckableMenu(bar)
+            self.minilogButtonMenu.addAction(self.actionShowExperimentEvents)
+            self.minilogButtonMenu.addAction(self.actionShowRemark)
+            self.minilogButtonMenu.addAction(self.actionShowScriptEvents)
+            self.minilogButtonMenu.addAction(self.actionShowScanEvents)
+            self.minilogButton.setMenu(self.minilogButtonMenu)
+            mla = QWidgetAction(bar)
+            mllayout = QHBoxLayout()
+            mllayout.addWidget(self.minilogButton)
+            mlframe = QFrame(bar)
+            mlframe.setLayout(mllayout)
+            mla.setDefaultWidget(mlframe)
+            bar.addAction(mla)
+
             self.bar = bar
             self.actionFitLinear.trigger()
 
@@ -729,7 +781,6 @@ class BaseHistoryWindow:
                 simpleTime = True,
                 simpleTimeSpec = timespec,
                 slidingWindow = True,
-                frombox = False,
                 tobox = False,
                 fromdate = 0,
                 todate = 0,
@@ -794,6 +845,9 @@ class BaseHistoryWindow:
             self.actionDeleteView, self.actionResetView, self.actionUnzoom,
             self.actionLogScale, self.actionLegend, self.actionSymbols,
             self.actionLines, self.actionFitPeak, self.actionFitArby,
+            self.actionShowMinilog, self.actionShowExperimentEvents,
+            self.actionShowRemark, self.actionShowScriptEvents,
+            self.actionShowScanEvents
         ]:
             action.setEnabled(on)
 
@@ -875,10 +929,7 @@ class BaseHistoryWindow:
             if info['slidingWindow']:
                 window = itime
         else:
-            if info['frombox']:
-                fromtime = mktime(localtime(info['fromdate']))
-            else:
-                fromtime = None
+            fromtime = mktime(localtime(info['fromdate']))
             if info['tobox']:
                 totime = mktime(localtime(info['todate']))
             else:
@@ -910,6 +961,7 @@ class BaseHistoryWindow:
         if view.totime is None:
             for key in view.uniq_keys:
                 self.keyviews.setdefault(key, []).append(view)
+            self.keyviews.setdefault('exp/minilog', []).append(view)
         return view
 
     def _getMetainfo(self, keys):
@@ -989,6 +1041,13 @@ class BaseHistoryWindow:
             self.actionLegend.setChecked(view.plot.isLegendEnabled())
             self.actionSymbols.setChecked(view.plot.hasSymbols)
             self.actionLines.setChecked(view.plot.hasLines)
+            self.actionShowMinilog.setChecked(view.plot.showMinilog)
+            self.actionShowExperimentEvents.setChecked(
+                view.plot.getTypeEnabled('newexperiment'))
+            self.actionShowRemark.setChecked(view.plot.getTypeEnabled('remark'))
+            self.actionShowScriptEvents.setChecked(view.plot.getTypeEnabled('scriptbegin'))
+            self.actionShowScanEvents.setChecked(view.plot.getTypeEnabled('scanbegin'))
+
             self.plotLayout.addWidget(view.plot)
             if view.plot.HAS_AUTOSCALE:
                 from gr.pygr import PlotAxes
@@ -1051,7 +1110,7 @@ class BaseHistoryWindow:
         row = self.viewList.row(view.listitem)
         self.viewList.takeItem(row)
         if view.totime is None:
-            for key in view.uniq_keys:
+            for key in view.uniq_keys.union(["exp/minilog"]):
                 self.keyviews[key].remove(view)
         view.cleanup()
         return row
@@ -1146,6 +1205,23 @@ class BaseHistoryWindow:
         # no second argument: the "arbitrary" action is not checkable
         self.currentPlot.beginFit(ArbitraryFitter, None,
                                   self.fitPickCheckbox.isChecked())
+
+    def on__actionShowMinilog_triggered(self, on):
+        self.currentPlot.setShowMinilog(on)
+
+    def on__actionShowExperimentEvents_triggered(self, on):
+        self.currentPlot.setTypeEnabled('newexperiment', on)
+        self.currentPlot.setTypeEnabled('sample', on)
+
+    def on__actionShowRemark_triggered(self, on):
+        self.currentPlot.setTypeEnabled('remark', on)
+
+    def on__actionShowScriptEvents_triggered(self, on):
+        self.currentPlot.setTypeEnabled('scriptbegin', on)
+        self.currentPlot.setTypeEnabled('scriptend', on)
+
+    def on__actionShowScanEvents_triggered(self, on):
+        self.currentPlot.setTypeEnabled('scanbegin', on)
 
 
 class HistoryPanel(BaseHistoryWindow, PlotPanel):
@@ -1309,6 +1385,7 @@ class BareHistoryPanel(BaseHistoryWindow, PlotPanel):
         plot.setMouseSelectionEnabled(False)
         plot.setMouseTracking(False)
         plot.setMousePanEnabled(False)
+        plot.setShowMinilog(False)
         self.showPlotDetails(self.shouldDisplayDetails(self.width(), self.height()))
 
     def shouldDisplayDetails(self, width, height):

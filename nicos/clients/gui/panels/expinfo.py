@@ -28,7 +28,8 @@ from nicos.clients.gui.panels.setup_panel import DetEnvPanel, ExpPanel, \
     GenericSamplePanel, SetupsPanel
 from nicos.clients.gui.utils import dialogFromUi, loadUi
 from nicos.core.utils import ADMIN
-from nicos.guisupport.qt import QMessageBox, QPushButton, QTimer, pyqtSlot
+from nicos.guisupport.qt import QDialogButtonBox, QMessageBox, QPushButton, \
+    QTimer, pyqtSlot
 from nicos.guisupport.widget import NicosWidget
 
 
@@ -49,10 +50,8 @@ class ExpInfoPanel(Panel):
       There are several panels that are useful for this:
 
       - ``nicos.clients.gui.panels.setup_panel.GenericSamplePanel`` -- a panel
-        that only shows a single input box for the sample name.
-      - ``nicos.clients.gui.panels.setup_panel.TasSamplePanel`` -- a panel that
-        also shows input boxes for triple-axis sample properties (such as
-        lattice constants).
+        that shows input for the sample parameters, like name, number, and
+        others.
 
     * ``popup_proposal_after`` -- if given, the proposal dialog will be opened
       when the daemon has been idle for more than the specified time interval
@@ -78,9 +77,12 @@ class ExpInfoPanel(Panel):
             lambda value, strvalue: ', '.join(sorted(value)))
         self.envLabel.setFormatCallback(
             lambda value, strvalue: ', '.join(sorted(value)))
+        self.usersLabel.setFormatCallback(
+            lambda value, strvalue: '\n'.join([v.strip()
+                                               for v in value.split(';')]))
 
         self._sample_panel = options.get('sample_panel', GenericSamplePanel)
-        self._new_exp_panel = options.get('new_exp_panel')
+        self._new_exp_panel = options.get('new_exp_panel', ExpPanel)
         self._finish_exp_panel = options.get('finish_exp_panel')
         self._timeout = options.get('popup_proposal_after', 0)
         if self._timeout:
@@ -134,8 +136,7 @@ class ExpInfoPanel(Panel):
 
     @pyqtSlot()
     def on_proposalBtn_clicked(self):
-        dlg = PanelDialog(self, self.client, ExpPanel, 'Proposal info',
-                          new_exp_panel=self._new_exp_panel,
+        dlg = PanelDialog(self, self.client, self._new_exp_panel, 'Proposal info',
                           finish_exp_panel=self._finish_exp_panel)
         dlg.exec()
 
@@ -159,6 +160,12 @@ class ExpInfoPanel(Panel):
     @pyqtSlot()
     def on_remarkBtn_clicked(self):
         dlg = dialogFromUi(self, 'panels/expinfo_remark.ui')
+        btns = dlg.buttonBox.standardButtons()
+        if self.client.viewonly:
+            btns &= ~QDialogButtonBox.StandardButton.Ok
+        else:
+            btns |= QDialogButtonBox.StandardButton.Ok
+        dlg.buttonBox.setStandardButtons(btns)
 
         def callback():
             self.showInfo('The remark will be added to the logbook as a '
@@ -168,6 +175,5 @@ class ExpInfoPanel(Panel):
         for ch in dlg.findChildren(NicosWidget):
             ch.setClient(self.client)
         dlg.remarkEdit.setFocus()
-        if not dlg.exec():
-            return
-        self.client.run('Remark(%r)' % dlg.remarkEdit.getValue())
+        if dlg.exec():
+            self.client.run('Remark(%r)' % dlg.remarkEdit.getValue())

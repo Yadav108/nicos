@@ -62,10 +62,10 @@ release:
 	$(UV) build
 
 codespell:
-	codespell .
+	@codespell .
 
 fixups:
-	sg scan -c tools/fixups/config
+	@ast-grep scan -c tools/fixups/config
 
 help:
 	@echo "Development targets:"
@@ -76,5 +76,7 @@ help:
 	@echo "  test-coverage   - run test suite with coverage reporting"
 	@echo "  lint            - check source with pylint"
 	@echo "  changelint      - check source with pylint (only files in last commit)"
+	@echo "  fixups          - check source with ast-grep"
+	@echo "  codespell       - check source with codespell"
 	@echo "  manualrelease   - create tarball for official release (for manual usage)"
 	@echo "  release         - create tarball for official release(jenkins usage)"
