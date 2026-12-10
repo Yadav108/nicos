@@ -1,6 +1,7 @@
 """HTTP server and WebSocket connection for the execution daemon."""
 
 import asyncio
+import collections
 import queue
 import socket
 import threading
@@ -16,6 +17,24 @@ from nicos.utils import createThread
 
 OUTGOING_BYTES_LIMIT = 100 * 1024 * 1024
 WRITE_TIMEOUT = 60
+
+
+def _blob(blob):
+    # The encoder copies contiguous buffers directly into its output.
+    if isinstance(blob, bytes):
+        return blob
+    view = memoryview(blob)
+    return view if view.c_contiguous else view.tobytes()
+
+
+def encode_event(event, data, blobs, encoding):
+    """Encode an event message, or an error message if it can't be encoded."""
+    try:
+        packed = wire.pack_payload(data, encoding)
+        return wire.encode(wire.Event(event, packed, [_blob(b) for b in blobs]),
+                           encoding)
+    except Exception as err:
+        return wire.encode(wire.EventError(event, str(err)), encoding)
 
 
 class Server:
@@ -96,12 +115,10 @@ class Server:
                 if command.name not in handler.commands:
                     handler.reply_error(command.id, 'unknown command')
                     continue
-                args = wire.unpack_payload(command.args, encoding,
-                                           allow_pickle=handler.authenticated)
-                if not isinstance(args, list):
-                    raise ProtocolError('command arguments must be a list')
                 handler.awaiting_reply = True
-                handler.commands_in.put((command.id, command.name, args))
+                # Payloads are unpacked in the handler thread: unpickling can
+                # be arbitrarily slow and must not stall other connections.
+                handler.commands_in.put((command.id, command.name, command.args))
         except (ProtocolError, ValueError, TypeError,
                 msgspec.DecodeError) as err:
             handler.close()
@@ -117,9 +134,17 @@ class Server:
     def emit(self, event, data, blobs, handler=None):
         with self.lock:
             targets = [handler] if handler else list(self.handlers)
+        # Serialize at most once per encoding, and only for interested
+        # clients, since this runs in the emitting (e.g. script) thread.
+        encoded = {}
         for target in targets:
+            if not target.wants_event(event):
+                continue
             try:
-                target.emit(event, data, blobs)
+                if target.encoding not in encoded:
+                    encoded[target.encoding] = encode_event(
+                        event, data, blobs, target.encoding)
+                target.enqueue_encoded(encoded[target.encoding], False)
             except Exception:
                 # Event delivery must never interrupt the measurement thread.
                 try:
@@ -153,7 +178,13 @@ class Handler(ConnectionHandler):
         self.client = host
         self.encoding = encoding
         self.commands_in = queue.Queue()
-        self.outgoing = asyncio.Queue()
+        # Only accessed on the event loop.  Replies are sent before queued
+        # events, so that a command's reply isn't stuck behind an event backlog.
+        self.out_replies = collections.deque()
+        self.out_events = collections.deque()
+        self.out_wakeup = asyncio.Event()
+        self.out_closing = False
+        self.close_task = None
         self.out_bytes = 0
         self.out_lock = threading.Lock()
         self.request_id = 0
@@ -171,17 +202,28 @@ class Handler(ConnectionHandler):
         except CloseConnection:
             pass
         except Exception:
-            self.close()
             self.log.exception('unexpected handler error')
         finally:
-            self.close()
+            # Flush pending replies, e.g. the reason for a failed login.
+            self.close(flush=True)
 
     def recv_command(self):
-        item = self.commands_in.get()
-        if item is None:
-            raise CloseConnection
-        self.request_id, name, args = item
-        return name, args
+        while True:
+            item = self.commands_in.get()
+            if item is None:
+                raise CloseConnection
+            self.request_id, name, payload = item
+            try:
+                args = wire.unpack_payload(payload, self.encoding,
+                                           allow_pickle=self.authenticated)
+                if not isinstance(args, list):
+                    raise ProtocolError('command arguments must be a list')
+            except Exception as err:
+                self.log.warning('invalid arguments for command %r: %s',
+                                 name, err)
+                self.send_error_reply('invalid command arguments: %s' % err)
+                continue
+            return name, args
 
     def send_ok_reply(self, payload):
         try:
@@ -202,21 +244,18 @@ class Handler(ConnectionHandler):
         self.enqueue(wire.Reply(request_id, False,
                                 wire.pack_payload(reason, self.encoding)))
 
-    def emit(self, event, data, blobs):
-        if not self.authenticated or event in self.event_mask or self.closed:
-            return
-        try:
-            packed = wire.pack_payload(data, self.encoding)
-            message = wire.Event(event, packed, [bytes(blob) for blob in blobs])
-        except Exception as err:
-            message = wire.EventError(event, str(err))
-        self.enqueue(message)
+    def wants_event(self, event):
+        return self.authenticated and not self.closed and \
+            event not in self.event_mask
 
     def enqueue(self, message):
+        self.enqueue_encoded(wire.encode(message, self.encoding),
+                             isinstance(message, wire.Reply))
+
+    def enqueue_encoded(self, encoded, is_reply):
         loop = self.server.loop
         if self.closed or not loop:
             return
-        encoded = wire.encode(message, self.encoding)
         with self.out_lock:
             if self.out_bytes + len(encoded) > OUTGOING_BYTES_LIMIT:
                 overflow = True
@@ -228,40 +267,63 @@ class Handler(ConnectionHandler):
             self.log.warning('outgoing queue full, closing connection')
             return
         try:
-            loop.call_soon_threadsafe(self._enqueue_encoded,
-                                      encoded,
-                                      isinstance(message, wire.Reply))
+            loop.call_soon_threadsafe(self._enqueue_on_loop, encoded, is_reply)
         except RuntimeError:
             with self.out_lock:
                 self.out_bytes -= len(encoded)
 
-    def _enqueue_encoded(self, encoded, is_reply):
-        if self.closed:
-            with self.out_lock:
-                self.out_bytes -= len(encoded)
+    def _enqueue_on_loop(self, encoded, is_reply):
+        # Messages enqueued before close() still arrive here before
+        # _close_on_loop, so a flushing close can deliver them.
+        if self.out_closing:
+            self._discard([encoded])
             return
         if is_reply:
             self.awaiting_reply = False
-        self.outgoing.put_nowait(encoded)
+            self.out_replies.append(encoded)
+        else:
+            self.out_events.append(encoded)
+        self.out_wakeup.set()
+
+    def _discard(self, messages):
+        with self.out_lock:
+            self.out_bytes -= sum(len(data) for data in messages)
 
     async def write_loop(self):
-        while True:
-            data = await self.outgoing.get()
-            if data is None:
-                break
-            try:
-                if self.encoding == 'json':
-                    await asyncio.wait_for(self.ws.send_str(data), timeout=WRITE_TIMEOUT)
+        try:
+            while True:
+                if self.out_replies:
+                    data = self.out_replies.popleft()
+                elif self.out_events and not self.out_closing:
+                    data = self.out_events.popleft()
+                elif self.out_closing:
+                    break
                 else:
-                    await asyncio.wait_for(self.ws.send_bytes(data), timeout=WRITE_TIMEOUT)
-            except Exception:
-                self.close()
-                break
-            finally:
-                with self.out_lock:
-                    self.out_bytes -= len(data)
+                    self.out_wakeup.clear()
+                    await self.out_wakeup.wait()
+                    continue
+                try:
+                    if self.encoding == 'json':
+                        await asyncio.wait_for(self.ws.send_str(data), timeout=WRITE_TIMEOUT)
+                    else:
+                        await asyncio.wait_for(self.ws.send_bytes(data), timeout=WRITE_TIMEOUT)
+                except Exception:
+                    self.close()
+                    break
+                finally:
+                    self._discard([data])
+        finally:
+            self._discard(self.out_replies)
+            self._discard(self.out_events)
+            self.out_replies.clear()
+            self.out_events.clear()
+            await self._close_socket()
 
-    def close(self):
+    def close(self, flush=False):
+        """Close the connection.
+
+        With *flush*, already enqueued replies are sent before closing.
+        """
         with self.close_lock:
             if self.closed:
                 return
@@ -270,13 +332,18 @@ class Handler(ConnectionHandler):
         loop = self.server.loop
         if loop and loop.is_running():
             try:
-                loop.call_soon_threadsafe(self._close_on_loop)
+                loop.call_soon_threadsafe(self._close_on_loop, flush)
             except RuntimeError:
                 pass
 
-    def _close_on_loop(self):
-        self.outgoing.put_nowait(None)
-        asyncio.create_task(self._close_socket())
+    def _close_on_loop(self, flush):
+        self.out_closing = True
+        self.out_wakeup.set()
+        if not flush:
+            self._discard(self.out_replies)
+            self.out_replies.clear()
+            # Also abort a write that may be blocked on a slow client.
+            self.close_task = asyncio.create_task(self._close_socket())
 
     async def _close_socket(self):
         try:
