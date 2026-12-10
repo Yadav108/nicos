@@ -167,7 +167,7 @@ class McpEndpoint:
             return _result(ident, _text('unknown argument %s; allowed: %s' % (
                 ', '.join(map(repr, unknown)), ', '.join(allowed) or 'none'),
                 is_error=True))
-        call =functools.partial(tool.func, McpContext(session, self.daemon),
+        call = functools.partial(tool.func, McpContext(session, self.daemon),
                                  **arguments)
         started = time.monotonic()
         try:

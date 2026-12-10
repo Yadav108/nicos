@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import statistics
+import threading
 import time
 from fnmatch import fnmatchcase
 
@@ -74,6 +75,8 @@ def _not_found(kind, name, candidates):
 
 
 def _lookup(name, items, kind):
+    # a copy: the script thread can load setups meanwhile
+    items = list(items)
     if name in items:
         return name
     for key in items:
@@ -485,10 +488,8 @@ def _position_detail(session, name, db):
                      ', '.join(map(_shown, _allowed_values(dev))))
     if db.get(key + '/fixed'):
         lines.append('fixed: %s' % db[key + '/fixed'])
-    try:
-        updated = session.cache.get_explicit(name, 'value')[0]
-    except Exception:
-        updated = None
+    # the client's own copy has the time too: no round trip to the server
+    updated = session.cache._db.get(key + '/value', (None, None))[1]
     if updated:
         lines.append('updated: %s (%d s ago)' % (
             time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(updated)),
@@ -514,11 +515,11 @@ def _attached(dev):
     return result
 
 
-def _users(session, targets):
+def _users(known, targets):
     """Return (user name, role, role description, attached object) of the
-    devices that attach one of *targets* (a device and its aliases)."""
+    *known* devices that attach one of *targets* (a device and its aliases)."""
     users = []
-    for name, user in sorted(session.devices.items(),
+    for name, user in sorted(known.items(),
                              key=lambda item: item[0].lower()):
         if isinstance(user, DeviceAlias):
             continue  # an alias forwards to its device: no attachments
@@ -531,8 +532,10 @@ def _users(session, targets):
 
 def _relations(session, name):
     """Lines saying how a device is connected: below, above and beside it."""
-    dev = _real_device(session, session.devices[name])
-    names = {id(device): devname for devname, device in session.devices.items()}
+    # a copy: the script thread can load setups meanwhile
+    known = dict(session.devices)
+    dev = _real_device(session, known[name])
+    names = {id(device): devname for devname, device in known.items()}
 
     def name_of(adev):
         return names.get(id(adev), getattr(adev, 'name', '?'))
@@ -541,8 +544,7 @@ def _relations(session, name):
     below = _attached(dev)
     if below:
         attached_names = [name_of(adev) for _, _, devices in below
-                          for adev in devices if name_of(adev) in
-                          session.devices]
+                          for adev in devices if name_of(adev) in known]
         db = _cached(session, attached_names, SHORT_KEYS) \
             if attached_names else {}
         lines.append('attached devices (below: what %s uses):' % name)
@@ -553,7 +555,7 @@ def _relations(session, name):
                 lines.append(label + 'not attached')
             for adev in devices:
                 adname = name_of(adev)
-                if adname not in session.devices:
+                if adname not in known:
                     lines.append(label + adname)
                 elif not _has_value(adev):
                     lines.append('%s%s  %s  (not readable)' % (
@@ -563,11 +565,11 @@ def _relations(session, name):
                         label, _position_line(session, adname, db),
                         device_type(adev)))
     # a parent may attach the device itself or an alias pointing to it
-    targets = [dev, session.devices[name]] + [
-        alias for alias in session.devices.values()
+    targets = [dev, known[name]] + [
+        alias for alias in known.values()
         if isinstance(alias, DeviceAlias) and
         _real_device(session, alias) is dev]
-    above = _users(session, targets)
+    above = _users(known, targets)
     if above:
         lines.append('used by (above: devices that attach %s):' % name)
         for user, role, description, adev in above:
@@ -581,7 +583,7 @@ def _relations(session, name):
                      'same device):')
         for user in dict.fromkeys(user for user, _, _, _ in above):
             siblings = ['%s=%s' % (role, name_of(adev))
-                        for role, _, devices in _attached(session.devices[user])
+                        for role, _, devices in _attached(known[user])
                         for adev in devices
                         if not any(adev is target for target in targets)]
             lines.append('  under %s: %s' % (user, ', '.join(siblings)
@@ -805,6 +807,10 @@ def get_output_logs(context, view='all', last_n=DEFAULT_LOG_ITEMS,
 
 DEFAULT_POINTS = 100
 MAX_POINTS = 500
+MAX_HISTORY_DAYS = 7
+# The only tool that can wait long (for the cache); the limit keeps it from
+# taking all threads that run the tool calls.
+HISTORY_QUERIES = threading.BoundedSemaphore(2)
 # The only keys with history here: parameters like passwords must not leak.
 HISTORY_KEYS = ('value', 'status', 'target')
 
@@ -873,6 +879,10 @@ def get_history(context, device=None, key='value', points=DEFAULT_POINTS,
     until = _parse_time(more.get('to') or 'now', 'to')
     if since >= until:
         raise ToolError('from must be before to')
+    # the cache sends the whole range in one reply, before any paging
+    if until - since > MAX_HISTORY_DAYS * 86400:
+        raise ToolError('the range from/to can be at most %d days; ask for '
+                        'several shorter ranges' % MAX_HISTORY_DAYS)
     older_than = None
     if cursor:
         try:
@@ -889,11 +899,16 @@ def get_history(context, device=None, key='value', points=DEFAULT_POINTS,
     source = dev.alias if real is not dev else name
     if not session.cache:
         raise ToolError('no cache connection: history is unavailable')
+    if not HISTORY_QUERIES.acquire(blocking=False):  # pylint: disable=consider-using-with
+        raise ToolError('busy: other history queries are running; try again '
+                        'in a moment')
     try:
         history = session.cache.history(source, key, since, until)
     except (CacheError, OSError) as err:
         raise ToolError('the cache did not answer the history query (%s); '
                         'it may be down, try again later' % err) from None
+    finally:
+        HISTORY_QUERIES.release()
 
     date_format = '%H:%M:%S'
     if time.localtime(since)[:3] != time.localtime(until)[:3]:
@@ -1060,7 +1075,9 @@ TOOLS = [
                       'description': 'What to follow; default value.'},
               'from': {'type': 'string',
                        'description': 'Start time, e.g. "-12h" or '
-                                      '"2026-11-24 14:00"; default "-1h".'},
+                                      '"2026-11-24 14:00"; default "-1h". '
+                                      'At most %d days before to.' %
+                                      MAX_HISTORY_DAYS},
               'to': {'type': 'string',
                      'description': 'End time, same forms; default "now".'},
               'points': {'type': 'integer', 'minimum': 1,

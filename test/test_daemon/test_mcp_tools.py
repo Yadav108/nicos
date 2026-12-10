@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import threading
 import time
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
@@ -53,7 +54,6 @@ def context(session):
     for name, values in CACHE_VALUES.items():
         for key, value in values.items():
             session.cache.put(name, key, value)
-    # values reach the server shortly after; "updated" is asked from there
     session.cache.flush()
     return _daemon_context(session)
 
@@ -877,6 +877,16 @@ def test_history_without_cache(context, monkeypatch):
         mcp_tools.get_history(context, device='T_empty')
 
 
+def test_history_queries_are_limited(context, monkeypatch):
+    monkeypatch.setattr(mcp_tools, 'HISTORY_QUERIES',
+                        threading.BoundedSemaphore(1))
+    mcp_tools.HISTORY_QUERIES.acquire()
+    with pytest.raises(ToolError, match='busy: other history queries'):
+        mcp_tools.get_history(context, device='temp1')
+    mcp_tools.HISTORY_QUERIES.release()
+    mcp_tools.get_history(context, device='temp1')
+
+
 def test_history_of_device_without_value(context):
     with pytest.raises(ToolError, match='Exp is not readable'):
         mcp_tools.get_history(context, device='Exp')
@@ -892,6 +902,7 @@ def test_history_of_device_without_value(context):
     ({'device': 'temp1', 'points': True}, 'points must be'),
     ({'device': 'temp1', 'from': 'yesterday'}, "cannot read from="),
     ({'device': 'temp1', 'from': 'now', 'to': '-1h'}, 'from must be before'),
+    ({'device': 'temp1', 'from': '-8d'}, 'at most 7 days'),
 ])
 def test_history_bad_arguments(context, arguments, error):
     with pytest.raises(ToolError, match=error):
