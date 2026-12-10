@@ -6,7 +6,7 @@ from typing import Any, Union
 
 import msgspec
 
-DEFAULT_PORT = 1301
+DEFAULT_PORT = 9301
 PROTO_VERSION = 30
 WS_PATH = '/daemon'
 SUBPROTOCOLS = ('nicos.msgpack.v1', 'nicos.json.v1')

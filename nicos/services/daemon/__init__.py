@@ -52,7 +52,7 @@ class NicosDaemon(Device):
         'server':         Param('Address to bind to (host or host[:port])',
                                 type=host(defaultport=DEFAULT_PORT),
                                 mandatory=True,
-                                ext_desc='The default port is ``1301``.'),
+                                ext_desc='The default port is ``9301``.'),
         'maxlogins':      Param('Maximum number of simultaneous clients '
                                 'served', type=int,
                                 default=10),

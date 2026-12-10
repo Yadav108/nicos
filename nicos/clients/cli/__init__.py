@@ -560,8 +560,8 @@ class NicosCmdClient(NicosClient):
 
     def ask_connect(self, ask_all=True):
         hostport = '%s:%s' % (self.conndata.host, self.conndata.port)
-        if hostport in (':', ':1301') or ask_all:
-            default = '' if hostport in (':', ':1301') else hostport
+        if hostport in (':', ':9301') or ask_all:
+            default = '' if hostport in (':', ':9301') else hostport
             default = default or 'localhost'
             server = self.ask_question('Server host:port?', default=default)
             if not server:
@@ -1111,7 +1111,7 @@ A SSH tunnel can be automatically set up for you with the following syntax:
 or in a ~/.nicos-client file, like this:
 
   [connect]
-  server = localhost:1301
+  server = localhost:9301
   user = admin
   passwd = secret
   via = root@instrumenthost

@@ -33,7 +33,6 @@ devices = dict(
     Daemon=device('nicos.services.daemon.NicosDaemon',
                   # Set the server to 'localhost' to only allow traffic from the local machine
                   # Set the server to the machine's IP to allow traffic from other machines
-                  # Default port is 1301
                   server='127.0.0.1',
                   authenticators=['Auth'],
                   loglevel='info',

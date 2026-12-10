@@ -148,7 +148,7 @@ class MainWindow(DlgUtils, QMainWindow):
         self.allowoutputlinewrap = False
 
         # set up the initial connection data
-        self.setConnData(ConnectionData('localhost', 1301, 'guest', None,
+        self.setConnData(ConnectionData('localhost', 9301, 'guest', None,
                                         viewonly=viewonly))
 
         # state members

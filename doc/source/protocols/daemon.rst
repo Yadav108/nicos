@@ -6,7 +6,7 @@ Basics
 ======
 
 The daemon serves HTTP on the host and port configured by its ``server``
-parameter (default port 1301).  ``GET /healthz`` returns ``ok``.  The
+parameter (default port 9301).  ``GET /healthz`` returns ``ok``.  The
 authenticated daemon connection is a WebSocket at ``/api/v1/daemon``.  Commands,
 replies and unsolicited events share this connection.  Other HTTP routes can be
 registered on the same aiohttp application.

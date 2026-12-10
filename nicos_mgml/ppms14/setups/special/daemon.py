@@ -22,8 +22,8 @@ devices = dict(
         # If server is a hostname (official computer name) or an IP
         # address the daemon service will be bound the the
         # corresponding network interface.
-        server = 'kfes2.troja.mff.cuni.cz:1301',
-        # server = 'localhost:1301',
+        server = 'kfes2.troja.mff.cuni.cz:9301',
+        # server = 'localhost:9301',
         authenticators = ['Auth', 'OAuth'],
         loglevel = 'info',
     ),

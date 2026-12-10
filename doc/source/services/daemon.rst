@@ -73,8 +73,8 @@ A simple setup file for the daemon could look like this::
   )
 
 The Daemon device needs to have a ``server`` parameter that specifies the
-listening address ``host:port``, in our example ``localhost:1301`` since the
-default port is ``1301``.
+listening address ``host:port``, in our example ``localhost:9301`` since the
+default port is ``9301``.
 
 The daemon serves HTTP at this address.  NICOS clients use the authenticated
 WebSocket endpoint ``/api/v1/daemon``; ``/healthz`` is available for health
