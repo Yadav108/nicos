@@ -23,9 +23,11 @@
 # *****************************************************************************
 
 import argparse
+import os
 import signal
 import sys
 from os import path
+from threading import Timer
 
 sys.path.insert(0, path.dirname(path.dirname(path.realpath(__file__))))
 
@@ -44,6 +46,9 @@ parser.add_argument('--debug', help='send log messages to stderr',
 parser.add_argument('--cache', '-c', dest='cache', action='store',
                     help='CACHE server:port, defaults to localhost:14869',
                     default='localhost')
+parser.add_argument('--timeout', type=int, default=600,
+                    help='kill the dry run after this many seconds, '
+                    'defaults to 600')
 parser.add_argument('sock', type=str, help='0MQ communication address')
 parser.add_argument('uuid', type=str, help='the uuid of the code')
 parser.add_argument('setups', help='comma separated list of setup files')
@@ -53,9 +58,14 @@ opts = parser.parse_args()
 
 code = sys.stdin.read()
 
-# kill forcibly after 10 minutes
+# kill forcibly after the timeout
 if hasattr(signal, 'alarm'):
-    signal.alarm(600)
+    signal.alarm(opts.timeout)
+else:
+    # e.g. on Windows
+    killer = Timer(opts.timeout, os.kill, (os.getpid(), signal.SIGTERM))
+    killer.daemon = True
+    killer.start()
 
 sys.exit(SimulationSession.run(opts.sock, opts.uuid, opts.setups.split(','),
                                opts.user, code, opts.quiet, opts.debug,

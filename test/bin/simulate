@@ -80,8 +80,8 @@ class TestSimulationSession(SimulationSession):
 
 parser = argparse.ArgumentParser(description='')
 
-# The options 'cache', 'quiet', and 'debug' are added for compatibility with
-# the 'nicos-simulate' script
+# The options 'cache', 'quiet', 'debug' and 'timeout' are added for
+# compatibility with the 'nicos-simulate' script
 parser.add_argument('--quiet', help='send only results', action='store_true',
                     default=False)
 parser.add_argument('--debug', help='send log messages to stderr',
@@ -89,6 +89,9 @@ parser.add_argument('--debug', help='send log messages to stderr',
 parser.add_argument('--cache', '-c', dest='cache', action='store',
                     help=f'CACHE server:port, defaults to {cache_addr}',
                     default=cache_addr)
+parser.add_argument('--timeout', type=int, default=30,
+                    help='kill the dry run after this many seconds, '
+                    'defaults to 30')
 parser.add_argument('sock', type=str, help='0MQ communication address')
 parser.add_argument('uuid', type=str, help='the uuid of the code')
 parser.add_argument('setups', type=str, help='comma separated list of setup files')
@@ -115,5 +118,5 @@ config.setup_subdirs = setup_subdirs
 # enable this if the helper is installed
 config.sandbox_simulation = bool(which('nicos-sandbox-helper'))
 
-selfDestructAfter(30)
+selfDestructAfter(opts.timeout)
 TestSimulationSession.run(opts.sock, opts.uuid, setups, opts.user, code)

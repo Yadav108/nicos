@@ -31,7 +31,7 @@ import sys
 import tempfile
 from os import path
 from threading import Thread
-from time import sleep
+from time import sleep, time as currenttime
 
 import zmq
 
@@ -265,16 +265,17 @@ class SimulationSupervisor(Thread):
     """
 
     def __init__(self, sandbox, uuid, code, setups, user, emitter,
-                 more_args=None, quiet=False, cache=None):
+                 more_args=None, quiet=False, cache=None, timeout=None):
         self.results = []
         Thread.__init__(self, target=self._run,
                         name='SimulationSupervisor',
                         args=(sandbox, uuid, code, setups, user, emitter,
-                              more_args or [], quiet, cache))
+                              more_args or [], quiet, cache, timeout))
         # "daemonize this thread" attribute, not referring to the NICOS daemon.
         self.daemon = True
 
-    def _run(self, sandbox, uuid, code, setups, user, emitter, args, quiet, cache=None):
+    def _run(self, sandbox, uuid, code, setups, user, emitter, args, quiet, cache=None,
+             timeout=None):
         socket = nicos_zmq_ctx.socket(zmq.DEALER)
         poller = zmq.Poller()
         poller.register(socket, zmq.POLLIN)
@@ -301,6 +302,8 @@ class SimulationSupervisor(Thread):
             options.append('--debug')
         if cache:
             options.append(f'--cache={cache}')
+        if timeout:
+            options.append('--timeout=%d' % timeout)
 
         proc = createSubprocess(prefixargs + [sys.executable, scriptname] +
                                 options + [
@@ -325,8 +328,17 @@ class SimulationSupervisor(Thread):
                             request.setSimstate('failed')
                             request.emitETA(emitter._controller)
                     if not quiet:
-                        session.log.warning('Dry run has terminated '
-                                            'prematurely')
+                        if emitter is not None and emitter is not getattr(
+                                session, 'daemon_device', None):
+                            # a caller's own emitter gets all messages of
+                            # its dry run, the daemon's clients none
+                            emitter.emit_event('simmessage', [
+                                'nicos', currenttime(), logging.WARNING,
+                                'Dry run has terminated prematurely\n',
+                                None, uuid])
+                        else:
+                            session.log.warning('Dry run has terminated '
+                                                'prematurely')
                     return
                 continue
             msgtype, msg = unserialize(socket.recv())

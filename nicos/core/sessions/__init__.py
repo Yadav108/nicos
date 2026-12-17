@@ -1519,7 +1519,8 @@ class Session:
 
     # -- Simulation support ---------------------------------------------------
 
-    def runSimulation(self, code, uuid='0', wait=True, quiet=False):
+    def runSimulation(self, code, uuid='0', wait=True, quiet=False,
+                      emitter=None, user=None, timeout=None):
         """Spawn a simulation of *code*.
 
         If *quiet* is true, only results will be emitted.
@@ -1529,6 +1530,11 @@ class Session:
         ``session.log_sender.add_result`` method.  Otherwise, the simulation is
         only started, and the method returns the supervisor object which can be
         waited for using ``join()``.
+
+        *emitter* receives the messages and the result instead of the daemon's
+        clients, *user* replaces the executing user, and *timeout* is the time
+        in seconds after which the simulation process stops itself (600 if
+        not given).
         """
         if not self.cache:
             raise NicosError('cannot start dry run, no cache is configured')
@@ -1553,14 +1559,15 @@ class Session:
         # create a thread that that start the simulation and forwards its
         # messages to the client(s)
         from nicos.core.sessions.simulation import SimulationSupervisor
-        emitter = getattr(self, 'daemon_device', None)
+        emitter = emitter or getattr(self, 'daemon_device', None)
         setups = [setup for setup in self.loaded_setups if
                   setup in self.explicit_setups or
                   self._setup_info[setup]['extended'].get('dynamic_loaded')]
-        user = self.getExecutingUser()
+        user = user or self.getExecutingUser()
         supervisor = SimulationSupervisor(self._sandbox_helper, uuid, code,
                                           setups, user, emitter, quiet=quiet,
-                                          cache=self.current_sysconfig.get('cache'))
+                                          cache=self.current_sysconfig.get('cache'),
+                                          timeout=timeout)
         supervisor.start()
         if wait:
             supervisor.join()
