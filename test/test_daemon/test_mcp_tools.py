@@ -238,12 +238,12 @@ def test_format_reply_truncates():
     assert '# hint: narrow it' in text
 
 
-def _call_tool(name, arguments):
+def _call_tool(name, arguments, timeout=10):
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                        'params': {'name': name, 'arguments': arguments}})
     request = Request('http://%s/mcp' % daemon_addr, data=body.encode(),
                       headers={'Content-Type': 'application/json'})
-    with urlopen(request, timeout=10) as response:
+    with urlopen(request, timeout=timeout) as response:
         result = json.loads(response.read())['result']
     text = result['content'][0]['text']
     assert len(text) <= mcp_tools.REPLY_LIMIT
@@ -1036,3 +1036,163 @@ def test_get_history_on_daemon(client):
     is_error, text = _call_tool('get_history', {'device': 'dm1',
                                                 'key': 'password'})
     assert is_error
+
+
+# -- dry run ------------------------------------------------------------------
+
+def _message(text, level=logging.INFO, exc_text=None, name='nicos'):
+    """A message as the dry run process sends it."""
+    return [name, time.time(), level, text + '\n', exc_text, 'uuid']
+
+
+def _fake_dry_run(monkeypatch, context, messages=(), result=None):
+    """Replace the dry run process; return the arguments it was called
+    with."""
+    calls = []
+
+    def run(code, uuid, **kwds):
+        calls.append(dict(kwds, code=code))
+        emitter = kwds['emitter']
+        for message in messages:
+            emitter.emit_event('simmessage', message)
+        if result is not None:
+            emitter.emit_event('simresult', [result[0], result[1], uuid])
+        return SimpleNamespace(join=lambda: None)
+
+    monkeypatch.setattr(context.session, 'runSimulation', run)
+    return calls
+
+
+def test_dry_run_passed(context, monkeypatch):
+    calls = _fake_dry_run(monkeypatch, context, [
+        _message('setting up dry run...'),
+        _message('moving', name='motor1')],
+        (61.0, {'motor1': ('5.000', '0.000', '5.000', ['mot']),
+                'temp1': ('4.2', None, None, [])}))
+    text = mcp_tools.dry_run(context, code='maw(motor1, 5)')
+    assert text.startswith('# dry_run | passed\n# truncated: no\n')
+    assert 'result: passed' in text
+    assert 'estimated time: 1 min (61 s)' in text
+    assert 'motor1: 0.000 to 5.000 (last 5.000) (aliases: mot)' in text
+    # a device that did not move has no range
+    assert 'temp1:' not in text
+    assert text.endswith('## output\nsetting up dry run...\nmotor1: moving')
+    assert calls == [{'code': 'maw(motor1, 5)', 'wait': False,
+                      'emitter': calls[0]['emitter'],
+                      'user': mcp_tools.DRY_RUN_USER,
+                      'timeout': mcp_tools.DRY_RUN_TIMEOUT}]
+    assert mcp_tools.DRY_RUN_USER.level == 10
+
+
+def test_dry_run_failed_shows_script_line(context, monkeypatch):
+    traceback = ('Traceback (most recent call last):\n'
+                 '  File "/nicos/core/sessions/simulation.py", line 222, in '
+                 'run\n'
+                 '  File "%s", line 2, in <module>\n'
+                 '    read(nodevice)\n'
+                 "NameError: name 'nodevice' is not defined" %
+                 mcp_tools.SCRIPT_PSEUDOFILE)
+    _fake_dry_run(monkeypatch, context, [
+        _message('Exception in dry run', logging.ERROR, traceback)],
+        (-1, {}))
+    text = mcp_tools.dry_run(context, code='printinfo(1)\nread(nodevice)')
+    assert text.startswith('# dry_run | failed\n')
+    assert 'result: failed\nerror: ERROR Exception in dry run\n' \
+        '    stopped at script line 2: read(nodevice)\n' \
+        "    NameError: name 'nodevice' is not defined" in text
+    assert 'estimated time' not in text
+    # the frames inside NICOS are left out
+    assert 'simulation.py' not in text
+
+
+def test_dry_run_stopped_at_the_time_limit(context, monkeypatch):
+    # no result, and the dry run took as long as the limit
+    monkeypatch.setattr(mcp_tools, 'DRY_RUN_TIMEOUT', 0)
+    _fake_dry_run(monkeypatch, context, [_message('setting up dry run...')])
+    text = mcp_tools.dry_run(context, code='while True:\n    pass')
+    assert text.startswith('# dry_run | stopped\n')
+    assert 'result: stopped after 0 s, the time limit' in text
+
+
+def test_dry_run_without_result(context, monkeypatch):
+    _fake_dry_run(monkeypatch, context)
+    text = mcp_tools.dry_run(context, code='read()')
+    assert 'result: failed: the dry run ended without a result' in text
+
+
+def test_dry_run_refuses_time_sleep(context, monkeypatch):
+    # the daemon refuses it in every script, before any dry run
+    calls = _fake_dry_run(monkeypatch, context)
+    text = mcp_tools.dry_run(context, code='import time\ntime.sleep(5)')
+    assert 'result: failed before the dry run started' in text
+    assert "use the NICOS command 'sleep'" in text
+    assert not calls
+
+
+def test_dry_run_one_at_a_time(context, monkeypatch):
+    monkeypatch.setattr(mcp_tools, 'DRY_RUNS', threading.Lock())
+    _fake_dry_run(monkeypatch, context, result=(0, {}))
+    mcp_tools.DRY_RUNS.acquire()  # pylint: disable=consider-using-with
+    with pytest.raises(ToolError, match='busy: another dry run is running'):
+        mcp_tools.dry_run(context, code='read()')
+    mcp_tools.DRY_RUNS.release()
+    assert 'result: passed' in mcp_tools.dry_run(context, code='read()')
+    # the lock is free again after a dry run
+    assert not mcp_tools.DRY_RUNS.locked()
+
+
+@pytest.mark.parametrize('arguments', [{}, {'code': ''}, {'code': '  \n'},
+                                       {'code': 42}])
+def test_dry_run_needs_code(context, arguments):
+    with pytest.raises(ToolError, match='code is required'):
+        mcp_tools.dry_run(context, **arguments)
+
+
+def test_simulation_stops_itself_at_the_timeout(session):
+    emitter = mcp_tools._DryRunEmitter('timeout-test')
+    started = time.monotonic()
+    supervisor = session.runSimulation('while True:\n    pass',
+                                       emitter.request.reqid, wait=False,
+                                       emitter=emitter, timeout=3)
+    supervisor.join(30)
+    assert not supervisor.is_alive()
+    assert emitter.result is None
+    # the process got --timeout=3, not the default of 30 s
+    assert time.monotonic() - started < 10
+    # the warning goes to the caller's emitter, not to the session log
+    assert [message for message in emitter.messages
+            if message[3] == 'Dry run has terminated prematurely\n'
+            and message[2] == logging.WARNING
+            and message[5] == 'timeout-test']
+
+
+def test_dry_run_on_daemon(client):
+    load_setup(client, 'daemontest')
+    idx = len(client._signals)
+
+    # sleep() takes no time in a dry run, only on the simulated clock
+    started = time.monotonic()
+    is_error, text = _call_tool('dry_run', {'code': 'maw(dm1, 3)\nsleep(60)'},
+                                timeout=60)
+    assert not is_error, text
+    assert time.monotonic() - started < 30
+    assert text.startswith('# dry_run | passed\n'), text
+    estimate = int(re.search(r'estimated time: .* \((\d+) s\)', text).group(1))
+    assert 60 <= estimate < 120, text
+    assert re.search(r'\ndm1: \S+ to \S+ \(last 3\.0+\)', text), text
+
+    is_error, text = _call_tool('dry_run',
+                                {'code': 'printinfo(1)\nread(nodevice)'},
+                                timeout=60)
+    assert not is_error, text
+    assert text.startswith('# dry_run | failed\n'), text
+    assert 'stopped at script line 2: read(nodevice)' in text
+
+    # nothing of an MCP dry run reaches the clients; a later script makes
+    # sure all earlier messages have arrived
+    client.run_and_wait("printinfo('mcp checks done')")
+    names = {sig[0] for sig in client._signals[idx:]}
+    assert not names & {'simmessage', 'simresult'}
+    shown = [sig[1][3] for sig in client._signals[idx:] if sig[0] == 'message']
+    assert 'mcp checks done\n' in shown
+    assert not [line for line in shown if 'dry run' in line.lower()]

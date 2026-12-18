@@ -13,17 +13,19 @@ import statistics
 import threading
 import time
 from fnmatch import fnmatchcase
+from uuid import uuid1
 
 import regex
 
 from nicos import config
-from nicos.core import CacheError, DeviceAlias, HasMapping, Measurable, \
-    Moveable, Readable
+from nicos.core import USER, CacheError, DeviceAlias, HasMapping, Measurable, \
+    Moveable, NicosError, Readable, User
 from nicos.core.status import OK, statuses
 from nicos.protocols.daemon import STATUS_IDLE, STATUS_IDLEEXC, \
     STATUS_INBREAK, STATUS_RUNNING, STATUS_STOPPING
 from nicos.services.daemon.mcp import Tool, ToolError
-from nicos.utils import SCRIPT_PSEUDOFILE, formatArgs
+from nicos.services.daemon.utils import parseScript
+from nicos.utils import SCRIPT_PSEUDOFILE, formatArgs, formatDuration
 from nicos.utils.loggers import INPUT
 
 REPLY_LIMIT = 40000
@@ -776,20 +778,26 @@ def _tidy(line):
     return re.sub(r'(?<=\S)\s{3,}', '  ', line.rstrip())
 
 
-def _short_traceback(exc_text, text):
+def _short_traceback(exc_text, text, script=None):
     """Return where a script stopped and the exception, without frames.
 
     The frames are NICOS internals with local variables: long, not useful
     to the model, and they could show values that should stay private.
+    *script* is the list of script lines, for tracebacks without the source
+    (those of a dry run).
     """
     lines = exc_text.rstrip().splitlines()
     result = []
     frames = [i for i, line in enumerate(lines) if SCRIPT_FRAME.search(line)]
     if frames:
         i = frames[-1]
-        source = lines[i + 1].strip() if i + 1 < len(lines) else ''
-        result.append('stopped at script line %s: %s' % (
-            SCRIPT_FRAME.search(lines[i]).group(1), source))
+        number = int(SCRIPT_FRAME.search(lines[i]).group(1))
+        if script is not None:
+            source = script[number - 1].strip() \
+                if 0 < number <= len(script) else ''
+        else:
+            source = lines[i + 1].strip() if i + 1 < len(lines) else ''
+        result.append('stopped at script line %s: %s' % (number, source))
     exception = lines[-1].strip() if lines else ''
     if exception and exception.split(': ', 1)[-1] not in text:
         result.append(exception)
@@ -1112,6 +1120,137 @@ def get_history(context, device=None, key='value', points=DEFAULT_POINTS,
     return '\n'.join(head + lines + body)
 
 
+# -- dry run ----------------------------------------------------------------
+
+DRY_RUN_TIMEOUT = 60
+# one MCP dry run at a time: each one starts a process that loads all setups
+DRY_RUNS = threading.Lock()
+# who runs the script in the dry run until the proxy passes the logged-in user
+DRY_RUN_USER = User('mcp', USER)
+
+
+class _DryRunRequest:
+    """The parts of a script request that the dry run updates."""
+
+    def __init__(self, reqid):
+        self.reqid = reqid
+
+    def updateRuntime(self, block, duration):
+        pass
+
+    def setSimstate(self, simstate):
+        pass
+
+    def emitETA(self, controller):
+        pass
+
+
+class _DryRunEmitter:
+    """Collects the messages and the result of a dry run, instead of the
+    daemon device that would send them to all clients."""
+
+    _controller = None
+
+    def __init__(self, reqid):
+        self.request = _DryRunRequest(reqid)
+        self.messages = []
+        self.result = None
+
+    def current_script(self):
+        return self.request
+
+    def emit_event(self, event, data):
+        if event == 'simmessage':
+            self.messages.append(data)
+        elif event == 'simresult':
+            self.result = data
+
+
+def _dry_run_message(message, script):
+    name, _created, level, text, exc_text = message[:5]
+    prefix = 'ERROR ' if level >= logging.ERROR else \
+        'WARNING ' if level >= logging.WARNING else ''
+    source = '' if name == 'nicos' else name + ': '
+    text = _cut('\n'.join(_tidy(line) for line in
+                          text.rstrip('\n').split('\n')), MAX_TEXT)
+    lines = ('%s%s%s' % (prefix, source, text)).split('\n')
+    if exc_text:
+        lines += _short_traceback(exc_text, text, script)
+    return lines[:1] + ['    ' + line for line in lines[1:]]
+
+
+def dry_run(context, code=None):
+    session = context.session
+    if not isinstance(code, str) or not code.strip():
+        raise ToolError('code is required: the script to check')
+    if not session.cache:
+        raise ToolError('no cache connection: a dry run needs the cache')
+    try:
+        blocks, _ = parseScript(code, None, compilecode=False)
+    except Exception as err:
+        # e.g. time.sleep, which the daemon refuses in every script
+        return format_reply('dry_run | failed', [
+            'result: failed before the dry run started',
+            'error: %s' % err], detail=True)
+    if not DRY_RUNS.acquire(blocking=False):  # pylint: disable=consider-using-with
+        raise ToolError('busy: another dry run is running; try again in a '
+                        'moment')
+    started = time.monotonic()
+    try:
+        emitter = _DryRunEmitter(str(uuid1()))
+        supervisor = session.runSimulation(
+            blocks[0], emitter.request.reqid, wait=False, emitter=emitter,
+            user=DRY_RUN_USER, timeout=DRY_RUN_TIMEOUT)
+        supervisor.join()
+    except NicosError as err:
+        raise ToolError('the dry run could not start: %s' % err) from None
+    finally:
+        DRY_RUNS.release()
+    # the dry run process stops itself at the time limit, without a result
+    timed_out = emitter.result is None and \
+        time.monotonic() - started >= DRY_RUN_TIMEOUT
+
+    script = code.splitlines()
+    output = [line for message in emitter.messages
+              for line in _dry_run_message(message, script)]
+    errors = [message for message in emitter.messages
+              if message[2] >= logging.ERROR]
+    if timed_out:
+        outcome = 'stopped'
+        lines = ['result: stopped after %d s, the time limit of a dry run; '
+                 'look for a loop that never ends or a wait for something '
+                 'that does not happen' % DRY_RUN_TIMEOUT]
+    elif emitter.result is None:
+        outcome = 'failed'
+        lines = ['result: failed: the dry run ended without a result']
+    elif emitter.result[0] < 0:
+        outcome = 'failed'
+        lines = ['result: failed']
+    else:
+        outcome = 'passed'
+        duration = emitter.result[0]
+        lines = ['result: passed',
+                 'estimated time: %s (%.0f s)' % (
+                     formatDuration(duration, precise=False), duration)]
+    if errors:
+        lines.append('error: %s' % '\n'.join(_dry_run_message(errors[0],
+                                                                script)))
+    if emitter.result:
+        ranges = sorted(emitter.result[1].items(),
+                        key=lambda item: item[0].lower())
+        moved = ['%s: %s to %s (last %s)%s' % (
+            name, low, high, last,
+            ' (aliases: %s)' % ', '.join(aliases) if aliases else '')
+            for name, (last, low, high, aliases) in ranges if low is not None]
+        if moved:
+            lines.append('## device ranges in the dry run (min to max)')
+            lines.extend(moved)
+    if output:
+        lines.append('## output')
+        lines.extend(output)
+    return format_reply('dry_run | %s' % outcome, lines, detail=True)
+
+
 TOOLS = [
     Tool('get_overview',
          'Call this first, once per conversation. Returns the rules for '
@@ -1225,4 +1364,19 @@ TOOLS = [
           'required': ['device'],
           'additionalProperties': False},
          get_history),
+    Tool('dry_run',
+         'Checks a NICOS script without moving anything: runs it in a '
+         'simulation of the instrument with the current values and the '
+         'loaded setups. Returns passed or failed, the first error with the '
+         'script line, the estimated time, the range each device moves '
+         'through, and the output. Stops after %d s; one dry run at a time. '
+         'The script is not started and not saved.' % DRY_RUN_TIMEOUT,
+         {'type': 'object',
+          'properties': {
+              'code': {'type': 'string',
+                       'description': 'The script, as it would be started.'},
+          },
+          'required': ['code'],
+          'additionalProperties': False},
+         dry_run),
 ]
