@@ -173,9 +173,19 @@ def _unit(dev):
         return '-'
 
 
-def _visible_devices(session):
+def _is_lowlevel(dev):
+    """Lowlevel devices are left out of the user's device list."""
+    return 'devlist' not in dev.visibility
+
+
+def _visible_devices(session, lowlevel=False):
     return {name: dev for name, dev in list(session.devices.items())
-            if 'devlist' in dev.visibility}
+            if lowlevel or not _is_lowlevel(dev)}
+
+
+def _check_lowlevel(lowlevel):
+    if not isinstance(lowlevel, bool):
+        raise ToolError('lowlevel must be true or false')
 
 
 def _setup_of_devices(session):
@@ -193,14 +203,17 @@ def _device_line(name, dev):
                                _description(dev))
 
 
-def _devices_index(session, pattern=None):
-    devices = _visible_devices(session)
+def _devices_index(session, pattern=None, lowlevel=False):
+    devices = _visible_devices(session, lowlevel)
     owner = _setup_of_devices(session)
     groups = {}
     for name in sorted(devices, key=str.lower):
         if pattern and not fnmatchcase(name.lower(), pattern.lower()):
             continue
-        groups.setdefault(owner.get(name, '(other)'), []).append(name)
+        group = owner.get(name, '(other)')
+        if _is_lowlevel(devices[name]):
+            group += ', lowlevel'
+        groups.setdefault(group, []).append(name)
     lines = []
     for setup in sorted(groups):
         lines.append('## setup %s' % setup)
@@ -419,6 +432,11 @@ def _overview(session, daemon):
     lines.append('devices: %d user-visible -> get_info(section="devices"); '
                  'values, limits: get_device_info' %
                  len(_visible_devices(session)))
+    lowlevel = sum(1 for dev in _visible_devices(session, True).values()
+                   if _is_lowlevel(dev))
+    if lowlevel:
+        lines.append('lowlevel devices (not in the user list): %d -> the same '
+                     'calls with lowlevel=true' % lowlevel)
     messages = daemon._messages
     lines.append('logs: %s -> get_output_logs (view="input": commands that '
                  'were started, view="problems": warnings and errors)' %
@@ -450,15 +468,20 @@ def get_overview(context):
     return _overview(context.session, context.daemon)
 
 
-def get_info(context, section=None, name=None):
+def get_info(context, section=None, name=None, lowlevel=False):
     if section is None:
         raise ToolError('section is required: setups, devices, commands or '
                         'topics')
     if section not in SECTIONS:
         raise _not_found('section', section, SECTIONS)
+    _check_lowlevel(lowlevel)
+    if lowlevel and section != 'devices':
+        raise ToolError('lowlevel is only for section="devices"')
     index, detail = SECTIONS[section]
     if name and not _is_pattern(name):
         return detail(context.session, name)
+    if lowlevel:
+        return _devices_index(context.session, name, lowlevel)
     return index(context.session, name)
 
 
@@ -529,9 +552,9 @@ def _position_line(session, name, db):
                                    key + '/status')))
 
 
-def _positions_index(session, setup=None):
-    devices = {name: dev for name, dev in _visible_devices(session).items()
-               if _has_value(dev)}
+def _positions_index(session, setup=None, lowlevel=False):
+    devices = {name: dev for name, dev in
+               _visible_devices(session, lowlevel).items() if _has_value(dev)}
     if setup:
         setup = _loaded_setup(session, setup)
         in_setup = (session.getSetupInfo().get(setup) or {}).get('devices', {})
@@ -539,7 +562,12 @@ def _positions_index(session, setup=None):
                    if name in in_setup}
     names = sorted(devices, key=str.lower)
     db = _cached(session, names, SHORT_KEYS)
-    lines = [_position_line(session, name, db) for name in names]
+    lines = [_position_line(session, name, db) for name in names
+             if not _is_lowlevel(devices[name])]
+    hidden = [name for name in names if _is_lowlevel(devices[name])]
+    if hidden:
+        lines.append('## lowlevel devices')
+        lines.extend(_position_line(session, name, db) for name in hidden)
     return format_reply('get_device_info | %s | '
                         'columns: name value unit status' %
                         ('setup=%s' % setup if setup else 'all devices'),
@@ -705,14 +733,16 @@ def _positions_detail(session, names):
     return format_reply('get_device_info | detail', lines, detail=True)
 
 
-def get_device_info(context, devices=None, setup=None):
+def get_device_info(context, devices=None, setup=None, lowlevel=False):
     if devices and setup:
         raise ToolError('give either devices or setup, not both')
+    _check_lowlevel(lowlevel)
     if isinstance(devices, str):
         devices = [devices]
     if devices:
+        # every device can be asked for by name, lowlevel or not
         return _positions_detail(context.session, devices)
-    return _positions_index(context.session, setup)
+    return _positions_index(context.session, setup, lowlevel)
 
 
 # -- output logs ----------------------------------------------------------
@@ -1273,6 +1303,11 @@ TOOLS = [
               'name': {'type': 'string',
                        'description': 'One item for full detail, or a '
                                       'pattern like "temp*".'},
+              'lowlevel': {'type': 'boolean',
+                           'description': 'Only for section="devices": also '
+                                          'list the lowlevel devices, which '
+                                          'are not in the user list. '
+                                          'Default false.'},
           },
           'required': ['section'],
           'additionalProperties': False},
@@ -1295,6 +1330,11 @@ TOOLS = [
                                          'form.'},
               'setup': {'type': 'string',
                         'description': 'Only the devices of this setup.'},
+              'lowlevel': {'type': 'boolean',
+                           'description': 'Also list the lowlevel devices, '
+                                          'which are not in the user list. '
+                                          'Default false; devices=[...] '
+                                          'takes any device.'},
           },
           'additionalProperties': False},
          get_device_info),

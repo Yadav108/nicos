@@ -79,6 +79,11 @@ def test_overview(context):
     assert re.search(r'^more setups: \d+ available, not loaded', text,
                      re.MULTILINE)
     assert 'devices: 10 user-visible' in text
+    lowlevel = [name for name, dev in context.session.devices.items()
+                if 'devlist' not in dev.visibility]
+    assert 'hidden' in lowlevel
+    assert 'lowlevel devices (not in the user list): %d -> the same calls ' \
+        'with lowlevel=true' % len(lowlevel) in text
     assert re.search(r'^commands: \d+ ', text, re.MULTILINE)
     exp.setDetectors(['det1'])
     try:
@@ -104,6 +109,32 @@ def test_devices_index(context):
     assert 'hidden' not in text
     assert text.index('## setup mcp\n') < text.index('motor1') < \
         text.index('## setup mcp_extra') < text.index('temp1')
+
+
+def test_devices_index_lowlevel(context):
+    text = mcp_tools.get_info(context, section='devices', lowlevel=True)
+    # each setup's lowlevel devices come after its user devices
+    assert text.index('## setup mcp\n') < text.index('motor1  moveable') < \
+        text.index('## setup mcp, lowlevel\n') < \
+        text.index('hidden  moveable  V  Low-level')
+    assert '## setup mcp_history, lowlevel\n' in text
+    assert '\nT_numbers  moveable  K' in text
+
+    text = mcp_tools.get_info(context, section='devices', name='hid*',
+                              lowlevel=True)
+    assert 'shown 1 of 1' in text
+    assert 'hidden  moveable' in text
+    assert 'hidden' not in mcp_tools.get_info(context, section='devices',
+                                              name='hid*')
+
+
+def test_lowlevel_bad_arguments(context):
+    with pytest.raises(ToolError, match='only for section="devices"'):
+        mcp_tools.get_info(context, section='commands', lowlevel=True)
+    with pytest.raises(ToolError, match='lowlevel must be true or false'):
+        mcp_tools.get_info(context, section='devices', lowlevel='yes')
+    with pytest.raises(ToolError, match='lowlevel must be true or false'):
+        mcp_tools.get_device_info(context, lowlevel=1)
 
 
 def test_devices_pattern(context):
@@ -261,6 +292,10 @@ def test_overview_and_info_on_daemon(client):
     is_error, text = _call_tool('get_info', {'section': 'devices'})
     assert not is_error, text
     assert 'dm1  moveable  mm' in text
+    is_error, text = _call_tool('get_info', {'section': 'devices',
+                                             'lowlevel': True})
+    assert not is_error, text
+    assert 'dm1  moveable  mm' in text
 
     is_error, text = _call_tool('get_info',
                                 {'section': 'commands', 'name': 'scan'})
@@ -280,6 +315,18 @@ def test_positions_short_form(context):
     assert 'temp1  4.200  K  busy: ramping' in text
     assert 'shutter  open  -  ok' in text
     assert 'hidden' not in text
+
+
+def test_positions_lowlevel(context):
+    text = mcp_tools.get_device_info(context, lowlevel=True)
+    assert text.index('motor1  12.300  deg  ok') < \
+        text.index('\n## lowlevel devices\n') < \
+        text.index('hidden  ?  V  no value in cache')
+    assert 'T_numbers  ' in text
+
+    text = mcp_tools.get_device_info(context, setup='mcp', lowlevel=True)
+    assert 'hidden  ?' in text
+    assert 'T_numbers' not in text
 
 
 def test_positions_of_one_setup(context):
@@ -481,7 +528,8 @@ def test_get_device_info_on_daemon(client):
 
     is_error, text = _call_tool('get_device_info', {'device': 'dm1'})
     assert is_error
-    assert text == "unknown argument 'device'; allowed: devices, setup"
+    assert text == "unknown argument 'device'; allowed: devices, setup, " \
+        "lowlevel"
 
     # a real Axis: dm1 is attached below it as its motor
     is_error, text = _call_tool('get_device_info', {'devices': ['dax']})
