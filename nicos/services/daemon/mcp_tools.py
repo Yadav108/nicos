@@ -8,8 +8,10 @@ import difflib
 import inspect
 import logging
 import math
+import os
 import re
 import statistics
+import tempfile
 import threading
 import time
 from fnmatch import fnmatchcase
@@ -25,7 +27,8 @@ from nicos.protocols.daemon import STATUS_IDLE, STATUS_IDLEEXC, \
     STATUS_INBREAK, STATUS_RUNNING, STATUS_STOPPING
 from nicos.services.daemon.mcp import Tool, ToolError
 from nicos.services.daemon.utils import parseScript
-from nicos.utils import SCRIPT_PSEUDOFILE, formatArgs, formatDuration
+from nicos.utils import DEFAULT_FILE_MODE, SCRIPT_PSEUDOFILE, \
+    ensureDirectory, formatArgs, formatDuration
 from nicos.utils.loggers import INPUT
 
 REPLY_LIMIT = 40000
@@ -1144,9 +1147,9 @@ def get_history(context, device=None, key='value', points=DEFAULT_POINTS,
                     'or narrow from/to')
     body = [row for _, row in shown]
     if not history:
-        head.append('# nothing found: no %s of %s in the cache history for '
-                    'this range or before it; the cache may keep no history, '
-                    'or the device never wrote this key' % (key, source))
+        head.append('# nothing found: no history of %s/%s in this range; the '
+                    'cache keeps no data this old (or was not running then), '
+                    'or the device never wrote this key' % (source, key))
     return '\n'.join(head + lines + body)
 
 
@@ -1209,19 +1212,22 @@ def _dry_run_message(message, script):
     return lines[:1] + ['    ' + line for line in lines[1:]]
 
 
-def dry_run(context, code=None):
-    session = context.session
+def _check_code(session, code):
     if not isinstance(code, str) or not code.strip():
         raise ToolError('code is required: the script to check')
     if not session.cache:
         raise ToolError('no cache connection: a dry run needs the cache')
+
+
+def _run_dry_run(session, code):
+    """Run *code* in a dry run; return the outcome (passed, failed or
+    stopped) and the lines that describe it."""
     try:
         blocks, _ = parseScript(code, None, compilecode=False)
     except Exception as err:
         # e.g. time.sleep, which the daemon refuses in every script
-        return format_reply('dry_run | failed', [
-            'result: failed before the dry run started',
-            'error: %s' % err], detail=True)
+        return 'failed', ['result: failed before the dry run started',
+                          'error: %s' % err]
     if not DRY_RUNS.acquire(blocking=False):  # pylint: disable=consider-using-with
         raise ToolError('busy: another dry run is running; try again in a '
                         'moment')
@@ -1278,7 +1284,143 @@ def dry_run(context, code=None):
     if output:
         lines.append('## output')
         lines.extend(output)
+    return outcome, lines
+
+
+def dry_run(context, code=None):
+    _check_code(context.session, code)
+    outcome, lines = _run_dry_run(context.session, code)
     return format_reply('dry_run | %s' % outcome, lines, detail=True)
+
+
+# -- create_script ------------------------------------------------------------
+
+# in the script folder of the current experiment
+SCRIPT_FOLDER = 'ai-generated'
+MAX_SCRIPT = 100000
+MAX_REQUEST = 2000
+# e.g. 20261218-153201-ab12: when the script was created, and 4 random digits
+SCRIPT_ID = re.compile(r'\d{8}-\d{6}-[0-9a-f]{4}\Z')
+# one script file written at a time
+SCRIPT_WRITES = threading.Lock()
+
+
+def _header_text(value, limit):
+    """*value* as one printable line of at most *limit* characters, safe
+    inside a comment of the script."""
+    text = ''.join(char for char in ' '.join(str(value).split())
+                   if char.isprintable())
+    return text if len(text) <= limit else text[:limit] + '...'
+
+
+def _request_quote(request):
+    """The user's request as a Markdown quote of at most MAX_REQUEST
+    characters, so that its own Markdown cannot change the file's layout."""
+    text = '\n'.join(''.join(char for char in line if char.isprintable())
+                     for line in request.strip().splitlines())
+    if len(text) > MAX_REQUEST:
+        text = text[:MAX_REQUEST] + '...'
+    return '\n'.join(('> ' + line).rstrip() for line in text.split('\n'))
+
+
+def _requests_text(filename, id, heading, requested_by, request):  # pylint: disable=redefined-builtin
+    """The requests file *filename* with one more section appended."""
+    try:
+        with open(filename, encoding='utf-8', errors='replace') as fp:
+            text = fp.read().rstrip('\n') + '\n'
+    except FileNotFoundError:
+        text = '# Requests for script %s\n' % id
+    return text + '\n## %s\nrequested by: %s\n\n%s\n' % (
+        heading, requested_by, _request_quote(request))
+
+
+def _created_of(filename):
+    """The creation time in the header of an existing script."""
+    with open(filename, encoding='utf-8', errors='replace') as fp:
+        for _ in range(20):
+            line = fp.readline()
+            if line.startswith('# created: '):
+                return line[len('# created: '):].strip()
+    return 'unknown'
+
+
+def _write_script(filename, text, mode):
+    """Replace *filename* by *text* in one step: readers never see half a
+    file."""
+    fd, tmpname = tempfile.mkstemp(dir=os.path.dirname(filename),
+                                   prefix='.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fp:
+            fp.write(text)
+        os.chmod(tmpname, mode)
+        os.replace(tmpname, filename)
+    except BaseException:
+        os.unlink(tmpname)
+        raise
+
+
+def create_script(context, code=None, request=None, id=None):  # pylint: disable=redefined-builtin
+    session = context.session
+    _check_code(session, code)
+    if len(code) > MAX_SCRIPT:
+        raise ToolError('code is too long: at most %d characters' % MAX_SCRIPT)
+    if not isinstance(request, str) or not request.strip():
+        raise ToolError("request is required: the user's request, in their "
+                        "words")
+    if id is not None and (not isinstance(id, str) or not SCRIPT_ID.match(id)):
+        raise ToolError('id must be an id that create_script returned, e.g. '
+                        '20261218-153201-ab12; leave it out for a new script')
+    exp = session.experiment
+    if exp is None:
+        raise ToolError('no experiment is set up, so there is no script '
+                        'folder')
+    folder = os.path.join(exp.scriptpath, SCRIPT_FOLDER)
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    if id is None:
+        action = 'created'
+        id = '%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), os.urandom(2).hex())
+        filename = os.path.join(folder, id + '.py')
+        created = now
+    else:
+        action = 'updated'
+        filename = os.path.join(folder, id + '.py')
+        if not os.path.isfile(filename):
+            raise ToolError('no script %s in %s; leave out id to create a new '
+                            'script' % (id, folder))
+        created = _created_of(filename)
+    requests = os.path.join(folder, id + '.md')
+    requested_by = _header_text(context.requested_by or 'unknown', 200)
+
+    # the dry run first: when another one is running, nothing is written
+    outcome, lines = _run_dry_run(session, code)
+    estimate = [line[len('estimated time: '):] for line in lines
+                if line.startswith('estimated time: ')]
+    header = [
+        '# AI-generated script, written by the NICOS MCP endpoint.',
+        '# It is not started: check it before you start it.',
+        '# id: %s' % id,
+        '# requested by: %s' % requested_by,
+        '# requests: %s' % os.path.basename(requests),
+        '# created: %s' % _header_text(created, 50),
+    ]
+    if action == 'updated':
+        header.append('# updated: %s' % now)
+    header.append('# dry run: %s at %s%s' % (
+        outcome, now, ', estimated time %s' % estimate[0] if estimate else ''))
+    mode = exp.managerights.get('enableFileMode', DEFAULT_FILE_MODE)
+    with SCRIPT_WRITES:
+        ensureDirectory(folder, **exp.managerights)
+        _write_script(filename, '\n'.join(header) + '\n\n' +
+                      code.rstrip('\n') + '\n', mode)
+        _write_script(requests, _requests_text(
+            requests, id, '%s · %s · dry run %s' % (now, action, outcome),
+            requested_by, request), mode)
+    return format_reply('create_script | %s, dry run %s' % (action, outcome), [
+        'id: %s (give it as id to change this script)' % id,
+        'file: %s' % filename,
+        "requests: %s (the user's requests for this script)" % requests,
+        'the script is not started: a person checks it and starts it',
+    ] + lines, detail=True)
 
 
 TOOLS = [
@@ -1419,4 +1561,29 @@ TOOLS = [
           'required': ['code'],
           'additionalProperties': False},
          dry_run),
+    Tool('create_script',
+         'Saves a NICOS script for a person to check and start; never starts '
+         'it. Runs the same dry run as dry_run first and writes the result '
+         'into the file header, also when it fails. Returns an id: give it '
+         'as id to replace the code of that script instead of creating a '
+         'new one. Busy while another dry run is running: then nothing is '
+         'written.',
+         {'type': 'object',
+          'properties': {
+              'code': {'type': 'string',
+                       'description': 'The whole script, as it would be '
+                       'started.'},
+              'request': {'type': 'string',
+                          'description': "The user's request, in their "
+                          'words; with id, what they asked to change. It is '
+                          "added to the script's requests file (.md next to "
+                          'the script).'},
+              'id': {'type': 'string',
+                     'description': 'The id of a script that create_script '
+                     'made earlier, to replace its code. Leave out for a new '
+                     'script.'},
+          },
+          'required': ['code', 'request'],
+          'additionalProperties': False},
+         create_script),
 ]

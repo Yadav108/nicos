@@ -190,6 +190,42 @@ def test_client_is_logged(endpoint, caplog):
     assert len(logged[3]) < 200
 
 
+def test_requested_by(monkeypatch):
+    seen = []
+
+    def who(context):
+        seen.append(context.requested_by)
+        return 'ok'
+
+    daemon = SimpleNamespace(log=logging.getLogger(LOGGER))
+    endpoint = mcp.McpEndpoint(daemon=daemon, tools=[
+        mcp.Tool('who', 'Who asks.', {'type': 'object'}, who)])
+
+    def call(method, params, client):
+        message = {'jsonrpc': '2.0', 'id': 1, 'method': method,
+                   'params': params}
+        return asyncio.run(endpoint.dispatch(message, client))
+
+    call('initialize', {'clientInfo': {'name': 'agent', 'version': '2.1'}},
+         '10.1.2.3')
+    call('tools/call', {'name': 'who'}, '10.1.2.3')
+    # another address that never named itself
+    call('tools/call', {'name': 'who'}, '10.9.9.9')
+    # a name that tries to span lines
+    call('initialize', {'clientInfo': {'name': 'a\nb', 'version': None}},
+         '10.1.2.3')
+    call('tools/call', {'name': 'who'}, '10.1.2.3')
+    assert seen == ['client at 10.1.2.3: agent 2.1 (unverified)',
+                    'client at 10.9.9.9: name unknown (unverified)',
+                    'client at 10.1.2.3: a b (unverified)']
+
+    # only the newest addresses are remembered
+    monkeypatch.setattr(mcp, 'MAX_CLIENTS', 2)
+    for address in ('10.0.0.1', '10.0.0.2', '10.0.0.3'):
+        call('initialize', {'clientInfo': {'name': address}}, address)
+    assert list(endpoint.client_names) == ['10.0.0.2', '10.0.0.3']
+
+
 def test_invalid_request(endpoint):
     reply = asyncio.run(endpoint.dispatch({'id': 1, 'method': 'ping'}))
     assert reply['error']['code'] == mcp.INVALID_REQUEST

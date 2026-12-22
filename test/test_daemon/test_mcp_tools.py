@@ -999,7 +999,8 @@ def test_history_alias(context):
 def test_history_nothing_found(context):
     since, until, _ = _hour()
     text = _query(context, 'T_empty', since, until)
-    assert '# nothing found: no value of T_empty in the cache history' in text
+    assert '# nothing found: no history of T_empty/value in this range; the ' \
+        'cache keeps no data this old' in text
     assert 'changes in range: 0' in text
 
 
@@ -1244,3 +1245,209 @@ def test_dry_run_on_daemon(client):
     shown = [sig[1][3] for sig in client._signals[idx:] if sig[0] == 'message']
     assert 'mcp checks done\n' in shown
     assert not [line for line in shown if 'dry run' in line.lower()]
+
+
+# -- create_script ------------------------------------------------------------
+
+@pytest.fixture
+def scripts(context, monkeypatch, tmp_path):
+    """Write the scripts into a temporary folder instead of the experiment's
+    script folder."""
+    monkeypatch.setattr(mcp_tools, 'SCRIPT_FOLDER', str(tmp_path))
+    context.requested_by = 'client at 10.0.0.1: tester 1.0 (unverified)'
+    return tmp_path
+
+
+def _script_id(text):
+    return re.search(r'^id: (\S+) ', text, re.M).group(1)
+
+
+def test_create_script(context, scripts, monkeypatch):
+    calls = _fake_dry_run(monkeypatch, context, result=(61.0, {}))
+    text = mcp_tools.create_script(context, code='maw(motor1, 5)\n',
+                                   request='move motor1 to 5')
+    assert text.startswith('# create_script | created, dry run passed\n')
+    ident = _script_id(text)
+    assert mcp_tools.SCRIPT_ID.match(ident)
+    filename = scripts / (ident + '.py')
+    assert 'file: %s\n' % filename in text
+    assert 'the script is not started' in text
+    assert 'estimated time: 1 min (61 s)' in text
+    # the dry run checked the code without the header
+    assert calls[0]['code'] == 'maw(motor1, 5)\n'
+    content = filename.read_text(encoding='utf-8')
+    header, code = content.split('\n\n', 1)
+    assert code == 'maw(motor1, 5)\n'
+    assert '# id: %s' % ident in header
+    assert '# requested by: client at 10.0.0.1: tester 1.0 (unverified)' \
+        in header
+    assert '# requests: %s.md' % ident in header
+    assert 'move motor1 to 5' not in content
+    assert '# updated' not in header
+    assert re.search(r'# dry run: passed at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d, '
+                     r'estimated time 1 min \(61 s\)$', header, re.M)
+    requests = scripts / (ident + '.md')
+    assert 'requests: %s (' % requests in text
+    assert re.fullmatch(
+        r'# Requests for script %s\n\n'
+        r'## [\d:\- ]+ · created · dry run passed\n'
+        r'requested by: client at 10\.0\.0\.1: tester 1\.0 \(unverified\)\n\n'
+        r'> move motor1 to 5\n' % ident,
+        requests.read_text(encoding='utf-8'))
+    assert sorted(item.name for item in scripts.iterdir()) == \
+        [ident + '.md', ident + '.py']
+
+
+def test_create_script_update_changes_the_same_file(context, scripts,
+                                                    monkeypatch):
+    _fake_dry_run(monkeypatch, context, result=(1.0, {}))
+    ident = _script_id(mcp_tools.create_script(context, code='read()',
+                                               request='read everything'))
+    filename = scripts / (ident + '.py')
+    created = re.search(r'# created: (.*)', filename.read_text()).group(1)
+    text = mcp_tools.create_script(context, code='printinfo(2)',
+                                   request='print 2 instead', id=ident)
+    assert text.startswith('# create_script | updated, dry run passed\n')
+    assert _script_id(text) == ident
+    # one script, not two
+    assert sorted(item.name for item in scripts.iterdir()) == \
+        [ident + '.md', ident + '.py']
+    content = filename.read_text()
+    assert content.endswith('\n\nprintinfo(2)\n')
+    assert '# created: %s' % created in content
+    assert '# updated: ' in content
+    # the first request stays, the change is added below it
+    requests = (scripts / (ident + '.md')).read_text(encoding='utf-8')
+    assert requests.count('\n## ') == 2
+    assert requests.index('> read everything\n') < \
+        requests.index(' · updated · dry run passed\n') < \
+        requests.index('> print 2 instead\n')
+
+
+def test_create_script_update_starts_missing_requests(context, scripts,
+                                                      monkeypatch):
+    # e.g. a script written before the requests file existed
+    _fake_dry_run(monkeypatch, context, result=(1.0, {}))
+    ident = _script_id(mcp_tools.create_script(context, code='read()',
+                                               request='read everything'))
+    (scripts / (ident + '.md')).unlink()
+    mcp_tools.create_script(context, code='read()', request='again', id=ident)
+    requests = (scripts / (ident + '.md')).read_text(encoding='utf-8')
+    assert requests.startswith('# Requests for script %s\n' % ident)
+    assert requests.count('\n## ') == 1
+    assert requests.endswith('\n> again\n')
+
+
+def test_create_script_written_when_the_dry_run_fails(context, scripts,
+                                                     monkeypatch):
+    _fake_dry_run(monkeypatch, context, [
+        _message('Exception in dry run', logging.ERROR)], (-1, {}))
+    text = mcp_tools.create_script(context, code='read(nodevice)',
+                                   request='read a device')
+    assert text.startswith('# create_script | created, dry run failed\n')
+    content = (scripts / (_script_id(text) + '.py')).read_text()
+    assert re.search(r'^# dry run: failed at [\d:\- ]+$', content, re.M)
+
+
+def test_create_script_busy_writes_nothing(context, scripts, monkeypatch):
+    monkeypatch.setattr(mcp_tools, 'DRY_RUNS', threading.Lock())
+    _fake_dry_run(monkeypatch, context, result=(0, {}))
+    mcp_tools.DRY_RUNS.acquire()  # pylint: disable=consider-using-with
+    try:
+        with pytest.raises(ToolError, match='busy'):
+            mcp_tools.create_script(context, code='read()', request='read')
+    finally:
+        mcp_tools.DRY_RUNS.release()
+    assert not list(scripts.iterdir())
+
+
+def test_create_script_header_stays_a_comment(context, scripts, monkeypatch):
+    # the request could otherwise end the comment and add code
+    _fake_dry_run(monkeypatch, context, result=(0, {}))
+    context.requested_by = 'client at x: evil\nmove(motor1, 99) (unverified)'
+    text = mcp_tools.create_script(
+        context, code='read()',
+        request='read\nmove(motor1, 99)\r\x00\u2028stop()' + 'x' * 3000)
+    content = (scripts / (_script_id(text) + '.py')).read_text()
+    header = content.split('\n\n', 1)[0].split('\n')
+    assert all(line.startswith('# ') for line in header), header
+    assert '\x00' not in content
+    compile(content, 'script', 'exec')
+
+
+def test_create_script_requests_stay_a_quote(context, scripts, monkeypatch):
+    # Markdown in the request cannot add headings to the requests file
+    _fake_dry_run(monkeypatch, context, result=(0, {}))
+    text = mcp_tools.create_script(
+        context, code='read()',
+        request='read\n## not a heading\n\n\x00done' + 'x' * 3000)
+    requests = (scripts / (_script_id(text) + '.md')).read_text(
+        encoding='utf-8')
+    body = requests.split('\n\n', 2)[2]
+    assert all(line == '>' or line.startswith('> ')
+               for line in body.rstrip('\n').split('\n')), body
+    assert '> ## not a heading\n>\n> done' in body
+    assert '\x00' not in requests
+    assert len(body) < mcp_tools.MAX_REQUEST + 100
+
+
+@pytest.mark.parametrize('arguments, error', [
+    ({'request': 'r'}, 'code is required'),
+    ({'code': 'read()'}, 'request is required'),
+    ({'code': 'read()', 'request': ' '}, 'request is required'),
+    ({'code': 'x' * 100001, 'request': 'r'}, 'code is too long'),
+    ({'code': 'read()', 'request': 'r', 'id': '../../etc/passwd'},
+     'id must be an id that create_script returned'),
+    ({'code': 'read()', 'request': 'r', 'id': 20261218},
+     'id must be an id that create_script returned'),
+    ({'code': 'read()', 'request': 'r', 'id': '20261218-153201-ab12'},
+     'no script 20261218-153201-ab12 in '),
+])
+def test_create_script_bad_arguments(context, scripts, monkeypatch,
+                                     arguments, error):
+    calls = _fake_dry_run(monkeypatch, context, result=(0, {}))
+    with pytest.raises(ToolError, match=re.escape(error)):
+        mcp_tools.create_script(context, **arguments)
+    assert not calls
+    assert not list(scripts.iterdir())
+
+
+def _rpc(method, params, timeout=10):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
+                       'params': params})
+    request = Request('http://%s/mcp' % daemon_addr, data=body.encode(),
+                      headers={'Content-Type': 'application/json'})
+    with urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())['result']
+
+
+def test_create_script_on_daemon(client):
+    load_setup(client, 'daemontest')
+    _rpc('initialize', {'protocolVersion': '2025-06-18',
+                        'clientInfo': {'name': 'test-agent',
+                                       'version': '0.1'}})
+    before = client.eval('dm1.read()')
+    target = 2 if before == 1 else 1
+    idx = len(client._signals)
+    result = _rpc('tools/call', {'name': 'create_script', 'arguments': {
+        'code': 'maw(dm1, %d)' % target, 'request': 'move dm1'}}, timeout=60)
+    text = result['content'][0]['text']
+    assert not result['isError'], text
+    assert text.startswith('# create_script | created, dry run passed\n'), text
+    filename = re.search(r'^file: (.*)$', text, re.M).group(1)
+    assert path.basename(path.dirname(filename)) == 'ai-generated'
+    exp_scripts = client.eval('session.experiment.scriptpath')
+    assert path.dirname(filename) == path.join(exp_scripts, 'ai-generated')
+    with open(filename, encoding='utf-8') as fp:
+        content = fp.read()
+    assert '# requested by: client at 127.0.0.1: test-agent 0.1 ' \
+        '(unverified)' in content
+    assert content.endswith('\n\nmaw(dm1, %d)\n' % target)
+    with open(filename[:-3] + '.md', encoding='utf-8') as fp:
+        assert fp.read().endswith('\n> move dm1\n')
+
+    # the script is not started and the clients get no event
+    client.run_and_wait("printinfo('mcp checks done')")
+    assert client.eval('dm1.read()') == before
+    names = {sig[0] for sig in client._signals[idx:]}
+    assert not names & {'simmessage', 'simresult'}

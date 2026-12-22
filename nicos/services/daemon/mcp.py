@@ -7,6 +7,7 @@ JSON responses only).
 import asyncio
 import functools
 import time
+from collections import OrderedDict
 
 from aiohttp import web
 
@@ -18,6 +19,8 @@ SERVER_NAME = 'nicos-daemon'
 # starts every log line of the endpoint in the daemon's log file
 LOG_PREFIX = '[mcp] '
 LOG_ARGUMENTS = 200
+# client names remembered from initialize, for the newest addresses
+MAX_CLIENTS = 100
 
 INSTRUCTIONS = (
     'This server gives access to a NICOS instrument control system. '
@@ -56,6 +59,11 @@ def _call_text(name, arguments):
     if len(text) > LOG_ARGUMENTS:
         text = text[:LOG_ARGUMENTS] + '...)'
     return text
+
+
+def _one_line(value, limit):
+    """*value* as one line of at most *limit* characters."""
+    return ' '.join(str(value).split())[:limit]
 
 
 def _reply_summary(text):
@@ -102,6 +110,8 @@ class McpEndpoint:
         self.daemon = daemon
         self.tools = {tool.name: tool for tool in tools}
         self.log = LoggerWrapper(daemon.log, LOG_PREFIX)
+        # address -> "name version" from the client's initialize request
+        self.client_names = OrderedDict()
 
     async def handle(self, request):
         try:
@@ -137,6 +147,7 @@ class McpEndpoint:
             log.info('initialize: client %.100r %.50r, protocol %.30r',
                      info.get('name'), info.get('version'),
                      params.get('protocolVersion'))
+            self._remember_client(client, info)
             return _result(ident, self._initialize(params))
         if method == 'ping':
             return _result(ident, {})
@@ -144,8 +155,24 @@ class McpEndpoint:
             return _result(ident, {'tools': [tool.describe() for tool
                                              in self.tools.values()]})
         if method == 'tools/call':
-            return await self._call_tool(ident, params, log)
+            return await self._call_tool(ident, params, log,
+                                         self._requested_by(client))
         return _error(ident, METHOD_NOT_FOUND, 'unknown method: %s' % method)
+
+    def _remember_client(self, client, info):
+        name = _one_line('%s %s' % (info.get('name') or 'unnamed',
+                                    info.get('version') or ''), 100)
+        self.client_names.pop(client, None)
+        self.client_names[client] = name
+        while len(self.client_names) > MAX_CLIENTS:
+            self.client_names.popitem(last=False)
+
+    def _requested_by(self, client):
+        """Who asked, as far as known without a login: the address and the
+        name the client gave itself, which nothing checks."""
+        name = self.client_names.get(client, 'name unknown')
+        return 'client at %s: %s (unverified)' % (client or 'unknown address',
+                                                  name)
 
     def _initialize(self, params):
         requested = params.get('protocolVersion')
@@ -158,7 +185,7 @@ class McpEndpoint:
             'instructions': INSTRUCTIONS,
         }
 
-    async def _call_tool(self, ident, params, log):
+    async def _call_tool(self, ident, params, log, requested_by=None):
         name = params.get('name')
         tool = self.tools.get(name)
         if tool is None:
@@ -176,7 +203,8 @@ class McpEndpoint:
             return _result(ident, _text('unknown argument %s; allowed: %s' % (
                 ', '.join(map(repr, unknown)), ', '.join(allowed) or 'none'),
                 is_error=True))
-        call = functools.partial(tool.func, McpContext(session, self.daemon),
+        call = functools.partial(tool.func, McpContext(session, self.daemon,
+                                                       requested_by),
                                  **arguments)
         started = time.monotonic()
         try:
